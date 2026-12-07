@@ -14,12 +14,18 @@ import (
 
 // Transcript is one recognized sentence.
 type Transcript struct {
-	ID          int64  `json:"id"`
-	Text        string `json:"text"`
-	DurationSec int    `json:"duration_sec"`
-	Engine      string `json:"engine"`
-	Timestamp   string `json:"timestamp"`
+	ID           int64  `json:"id"`
+	Text         string `json:"text"`
+	DurationSec  int    `json:"duration_sec"`
+	Engine       string `json:"engine"`
+	Timestamp    string `json:"timestamp"`
+	Speaker      string `json:"speaker,omitempty"`
+	SpeakerScore string `json:"speaker_score,omitempty"`
+	AudioPath    string `json:"audio_path,omitempty"`
 }
+
+// SpeakerSkip 表示混说跳过，不作为具体成员名。
+const SpeakerSkip = "__skip__"
 
 // HistoryDB stores transcripts (asr.db).
 type HistoryDB struct {
@@ -40,29 +46,75 @@ func OpenHistory(path string) (*HistoryDB, error) {
 		text TEXT NOT NULL,
 		duration_sec INTEGER NOT NULL DEFAULT 0,
 		engine TEXT NOT NULL DEFAULT '',
-		timestamp TEXT NOT NULL
+		timestamp TEXT NOT NULL,
+		speaker TEXT NOT NULL DEFAULT '',
+		speaker_score TEXT NOT NULL DEFAULT '',
+		audio_path TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_transcripts_timestamp ON transcripts(timestamp DESC);`
 	if _, err = db.Exec(schema); err != nil {
 		db.Close()
 		return nil, err
 	}
+	// 旧库平滑升级：缺列则补，避免历史数据丢失。
+	for _, col := range []struct{ name, ddl string }{
+		{"speaker", "ALTER TABLE transcripts ADD COLUMN speaker TEXT NOT NULL DEFAULT ''"},
+		{"speaker_score", "ALTER TABLE transcripts ADD COLUMN speaker_score TEXT NOT NULL DEFAULT ''"},
+		{"audio_path", "ALTER TABLE transcripts ADD COLUMN audio_path TEXT NOT NULL DEFAULT ''"},
+	} {
+		var n int
+		if err = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('transcripts') WHERE name = ?", col.name).Scan(&n); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if n == 0 {
+			if _, err = db.Exec(col.ddl); err != nil {
+				db.Close()
+				return nil, err
+			}
+		}
+	}
 	return &HistoryDB{db: db}, nil
 }
 
 func (h *HistoryDB) Close() error { return h.db.Close() }
 
-func (h *HistoryDB) Save(text string, durationSec int, engine string, capturedAt time.Time) (*Transcript, error) {
+func (h *HistoryDB) Save(text string, durationSec int, engine string, capturedAt time.Time, speaker, speakerScore, audioPath string) (*Transcript, error) {
 	ts := capturedAt.UTC().Format("2006-01-02T15:04:05")
 	res, err := h.db.Exec(
-		"INSERT INTO transcripts (text, duration_sec, engine, timestamp) VALUES (?, ?, ?, ?)",
-		text, durationSec, engine, ts,
+		"INSERT INTO transcripts (text, duration_sec, engine, timestamp, speaker, speaker_score, audio_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		text, durationSec, engine, ts, speaker, speakerScore, audioPath,
 	)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &Transcript{ID: id, Text: text, DurationSec: durationSec, Engine: engine, Timestamp: ts}, nil
+	return &Transcript{ID: id, Text: text, DurationSec: durationSec, Engine: engine, Timestamp: ts, Speaker: speaker, SpeakerScore: speakerScore, AudioPath: audioPath}, nil
+}
+
+// Get 返回单条记录，供标注时读取其音频路径。
+func (h *HistoryDB) Get(id int64) (*Transcript, error) {
+	var t Transcript
+	err := h.db.QueryRow(
+		"SELECT id, text, duration_sec, engine, timestamp, speaker, speaker_score, audio_path FROM transcripts WHERE id = ?", id,
+	).Scan(&t.ID, &t.Text, &t.DurationSec, &t.Engine, &t.Timestamp, &t.Speaker, &t.SpeakerScore, &t.AudioPath)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// SetSpeaker 写回标注结果（name 为空表示清除；混说用 SpeakerSkip）。
+func (h *HistoryDB) SetSpeaker(id int64, name, score string) (*Transcript, error) {
+	res, err := h.db.Exec("UPDATE transcripts SET speaker = ?, speaker_score = ? WHERE id = ?", name, score, id)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return h.Get(id)
 }
 
 func (h *HistoryDB) List(limit, offset int, keyword string) ([]Transcript, int, error) {
@@ -83,7 +135,7 @@ func (h *HistoryDB) List(limit, offset int, keyword string) ([]Transcript, int, 
 	if err := h.db.QueryRow("SELECT COUNT(*) FROM transcripts"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	q := "SELECT id, text, duration_sec, engine, timestamp FROM transcripts" + where +
+	q := "SELECT id, text, duration_sec, engine, timestamp, speaker, speaker_score, audio_path FROM transcripts" + where +
 		" ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
 	rows, err := h.db.Query(q, append(args, limit, offset)...)
 	if err != nil {
@@ -93,7 +145,7 @@ func (h *HistoryDB) List(limit, offset int, keyword string) ([]Transcript, int, 
 	items := make([]Transcript, 0, limit)
 	for rows.Next() {
 		var t Transcript
-		if err := rows.Scan(&t.ID, &t.Text, &t.DurationSec, &t.Engine, &t.Timestamp); err != nil {
+		if err := rows.Scan(&t.ID, &t.Text, &t.DurationSec, &t.Engine, &t.Timestamp, &t.Speaker, &t.SpeakerScore, &t.AudioPath); err != nil {
 			return nil, 0, err
 		}
 		items = append(items, t)
