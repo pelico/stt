@@ -12,6 +12,12 @@ type Engine interface {
 	Recognize(pcm []byte) (string, error)
 }
 
+// SpeakerAware 是可选接口：识别后返回本段说话人（GCP sensevoice 顺带返回，零额外请求）。
+// 只有 openai 引擎实现；调用方用 type assert 读取，不改动 Engine 签名，其他引擎零影响。
+type SpeakerAware interface {
+	LastSpeaker() (name, score string)
+}
+
 // PCMToWAV wraps raw s16le PCM in a WAV container.
 func PCMToWAV(pcm []byte, sampleRate int) []byte {
 	dataLen := len(pcm)

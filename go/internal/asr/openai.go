@@ -8,7 +8,9 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +20,10 @@ type OpenAI struct {
 	timeouts Timeouts
 	client   *http.Client
 	pred     *LatencyPredictor
+
+	spkMu    sync.RWMutex
+	spkName  string // 本段说话人；GCP sensevoice 顺带返回，unknown 归一化为空
+	spkScore string
 }
 
 func NewOpenAI(cfg Config, t Timeouts) *OpenAI {
@@ -30,7 +36,21 @@ func NewOpenAI(cfg Config, t Timeouts) *OpenAI {
 }
 func (o *OpenAI) Name() string { return "openai" }
 
+// LastSpeaker 实现 asr.SpeakerAware，返回本段说话人（未识别/混说返回空）。
+func (o *OpenAI) LastSpeaker() (string, string) {
+	o.spkMu.RLock()
+	defer o.spkMu.RUnlock()
+	return o.spkName, o.spkScore
+}
+
+func (o *OpenAI) setSpeaker(name, score string) {
+	o.spkMu.Lock()
+	o.spkName, o.spkScore = name, score
+	o.spkMu.Unlock()
+}
+
 func (o *OpenAI) Recognize(pcm []byte) (string, error) {
+	o.setSpeaker("", "") // 每次识别前清空，避免失败段复用上一段的说话人
 	baseURL := strings.TrimRight(o.cfg.Str("openai_base_url"), "/")
 	apiKey := o.cfg.Str("openai_api_key")
 	if baseURL == "" || apiKey == "" {
@@ -92,17 +112,37 @@ func (o *OpenAI) Recognize(pcm []byte) (string, error) {
 		return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data))
 	}
 	var parsed struct {
-		Text string `json:"text"`
+		Text         string `json:"text"`
+		Speaker      any    `json:"speaker"`
+		SpeakerScore any    `json:"speaker_score"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return "", fmt.Errorf("bad_response: %w", err)
 	}
+	// GCP sensevoice v3.3 顺带返回 speaker / speaker_score；unknown 或非字符串视为未标注。
+	name := ""
+	if s, ok := parsed.Speaker.(string); ok {
+		s = strings.TrimSpace(s)
+		if s != "" && s != "unknown" {
+			name = s
+		}
+	}
+	score := ""
+	if parsed.SpeakerScore != nil {
+		switch v := parsed.SpeakerScore.(type) {
+		case string:
+			score = strings.TrimSpace(v)
+		case float64:
+			score = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
+	o.setSpeaker(name, score)
 	return strings.TrimSpace(parsed.Text), nil
 }
 
 // SlowPredictor 接口实现：供 Server 记录预测日志与慢请求告警。
-func (o *OpenAI) Predict(d float64) float64        { return o.pred.Predict(d) }
-func (o *OpenAI) SlowThreshold(d float64) float64  { return o.pred.SlowThreshold(d) }
-func (o *OpenAI) LearnedRT() float64               { return o.pred.LearnedRT() }
-func (o *OpenAI) LearnedOverhead() float64         { return o.pred.LearnedOverhead() }
-func (o *OpenAI) Observe(lat, d float64)           { o.pred.Observe(lat, d) }
+func (o *OpenAI) Predict(d float64) float64       { return o.pred.Predict(d) }
+func (o *OpenAI) SlowThreshold(d float64) float64 { return o.pred.SlowThreshold(d) }
+func (o *OpenAI) LearnedRT() float64              { return o.pred.LearnedRT() }
+func (o *OpenAI) LearnedOverhead() float64        { return o.pred.LearnedOverhead() }
+func (o *OpenAI) Observe(lat, d float64)          { o.pred.Observe(lat, d) }
