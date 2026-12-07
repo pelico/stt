@@ -14,11 +14,12 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 
-from app.audio_dump import dump_rejected
+from app.audio_dump import dump_rejected, save_segment, segment_path
 from app.auth import COOKIE_NAME, make_token, password_matches, verify_token
 from app.config import settings
 from app.database import (
     init_db, save_transcript, list_transcripts, count_transcripts, iso_utc,
+    get_transcript, set_speaker,
 )
 from app.diagnostics import metrics
 from app.logbuffer import BufferHandler, LogBuffer
@@ -229,8 +230,9 @@ async def on_speech_segment(audio_data: bytes, wall_iso: Optional[str] = None) -
         )
         return False
 
+    asr_engine = get_asr(cfg)
     try:
-        text = await get_asr(cfg).recognize(audio_data)
+        text = await asr_engine.recognize(audio_data)
     except Exception as e:
         _asr_failures += 1
         logger.error(
@@ -277,13 +279,26 @@ async def on_speech_segment(audio_data: bytes, wall_iso: Optional[str] = None) -
         text.replace("\n", " ")[:120],
     )
 
+    # 声纹：GCP 在转写响应里顺带返回 speaker（零额外请求/出站流量）。
+    # 仅 openai 引擎有这两个属性，其他引擎无。
+    speaker = getattr(asr_engine, "last_speaker", None)
+    speaker_score = getattr(asr_engine, "last_speaker_score", None)
+
+    # 段音频落盘：标注时要用它向 GCP 注册声纹。短段不存（样本太差）。
+    audio_name = None
+    if settings.speaker_enabled and settings.save_segment_audio and duration_sec >= 2.0:
+        audio_name = await asyncio.to_thread(save_segment, audio_data)
+
     try:
         record = await asyncio.to_thread(
             save_transcript,
             text=text,
             duration_sec=int(duration_sec),
+            audio_path=audio_name,
             engine=cfg.get("asr_engine"),
             timestamp=captured_at,
+            speaker=speaker,
+            speaker_score=speaker_score,
         )
     except Exception as e:
         logger.error("保存数据库失败: %s", e)
@@ -295,6 +310,8 @@ async def on_speech_segment(audio_data: bytes, wall_iso: Optional[str] = None) -
         "timestamp": iso_utc(record.timestamp) if record else iso_utc(captured_at),
         "duration_sec": int(duration_sec),
         "id": record.id if record else None,
+        "speaker": getattr(record, "speaker", None) if record else speaker,
+        "audio_path": audio_name,
     }
     _broadcast(message)
     return True
@@ -478,6 +495,110 @@ async def get_transcripts(
     )
     total = await asyncio.to_thread(count_transcripts, keyword=keyword)
     return {"items": [r.to_dict() for r in records], "total": total}
+
+
+# ---------- 声纹标注 ----------
+# 设计：GCP sensevoice 提供 /speaker/enroll（注册）与 /speaker/list（名单），
+# stt 只透传该段的 WAV 与姓名。标注永不打断识别流水线（失败只回错误，不改库）。
+SPEAKER_SKIP = "__skip__"
+
+
+def _speaker_endpoint(path: str) -> Optional[str]:
+    """从运行时配置取 GCP 声纹端点地址（与转写同一 base_url）。"""
+    base = (get_runtime().get("openai_base_url") or "").strip().rstrip("/")
+    if not base:
+        return None
+    return f"{base}{path}"
+
+
+async def _gcp_speaker_request(path: str, *, files=None, data=None, timeout_sec=20):
+    """调用 GCP 声纹端点，带上与转写相同的 Bearer key。"""
+    import requests
+
+    url = _speaker_endpoint(path)
+    if not url:
+        raise RuntimeError("未配置 ASR 服务地址，无法使用声纹标注")
+    api_key = (get_runtime().get("openai_api_key") or "").strip()
+    return await asyncio.to_thread(
+        lambda: requests.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            files=files,
+            data=data,
+            timeout=(5, timeout_sec),
+        )
+    )
+
+
+@app.post("/api/transcripts/{record_id}/speaker")
+async def annotate_speaker(record_id: int, payload: dict):
+    """给一条字幕标注说话人。
+
+    body: {"name": "爸爸"} / {"name": "__skip__"}（混说跳过）/ {"name": ""}（清除）
+    注册成功或清除/跳过后写回数据库并广播，前端实时栏同步更新。
+    """
+    if not settings.speaker_enabled:
+        raise HTTPException(status_code=400, detail="声纹功能未启用")
+    name = str((payload or {}).get("name") or "").strip()[:64]
+    if name == SPEAKER_SKIP:
+        name = SPEAKER_SKIP
+    record = await asyncio.to_thread(get_transcript, record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="记录不存在")
+
+    score = None
+    if name and name != SPEAKER_SKIP:
+        path = segment_path(record.audio_path)
+        if not path or not os.path.exists(path):
+            raise HTTPException(
+                status_code=410, detail="该记录的音频已过期，无法注册声纹"
+            )
+        try:
+            with open(path, "rb") as f:
+                resp = await _gcp_speaker_request(
+                    "/speaker/enroll",
+                    files={"file": ("audio.wav", f, "audio/wav")},
+                    data={"name": name},
+                )
+            resp.raise_for_status()
+            score = str(resp.json().get("score") or "") or None
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("声纹注册失败: %s", e)
+            raise HTTPException(status_code=502, detail=f"声纹服务不可用: {e}")
+
+    updated = await asyncio.to_thread(set_speaker, record_id, name, score)
+    _broadcast({
+        "type": "speaker",
+        "id": record_id,
+        "speaker": name or None,
+        "speaker_score": score,
+    })
+    return {"ok": True, "speaker": name or None, "speaker_score": score}
+
+
+@app.get("/api/speakers")
+async def list_speakers():
+    """查询 GCP 声纹库里已注册的人名。"""
+    if not settings.speaker_enabled:
+        return {"names": []}
+    try:
+        url = _speaker_endpoint("/speaker/list")
+        if not url:
+            return {"names": []}
+        api_key = (get_runtime().get("openai_api_key") or "").strip()
+        import requests
+        resp = await asyncio.to_thread(
+            requests.get, url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=(5, 15),
+        )
+        resp.raise_for_status()
+        return {"names": resp.json().get("names", [])}
+    except Exception as e:
+        logger.warning("读取声纹名单失败: %s", e)
+        return {"names": []}
 
 
 @app.get("/api/settings")
