@@ -141,7 +141,7 @@ func (d *AudioDump) prune() {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
 	for i := 0; i < len(files)-d.maxKeep; i++ {
-		_ = os.Remove(filepath.Join(dir, files[i].Name()))
+		_ = os.Remove(filepath.Join(d.dir, files[i].Name()))
 	}
 }
 
