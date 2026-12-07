@@ -140,10 +140,12 @@ function onTranscript(m) {
   if (box.querySelector('.transcript-empty')) box.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'line new';
+  // 短段（<2s）没落盘不能注册声纹，但 GCP 照样返回判断结果——有名字就必须显示
+  const showSpk = SPEAKER_ON && m.id && ((m.duration_sec||0) >= 2 || !!m.speaker);
   div.innerHTML = `<span class="time">${esc(fmtTime(m.timestamp))}</span><span class="text">${esc(m.text)}</span>` +
-    (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2 ? `<button class="spk-tag" data-id="${esc(m.id)}"></button>` : '') +
+    (showSpk ? `<button class="spk-tag" data-id="${esc(m.id)}"></button>` : '') +
     `<span class="tag">${esc(m.duration_sec||0)}s</span>`;
-  if (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2) refreshSpkTag(div.querySelector('.spk-tag'), m);
+  if (showSpk) refreshSpkTag(div.querySelector('.spk-tag'), m);
   // newest first: prepend instead of append, keep viewport at top
   box.insertBefore(div, box.firstChild);
   box.scrollTop = 0;
@@ -160,7 +162,8 @@ function onTranscript(m) {
 }
 
 function transcriptItem(m) {
-  const spk = (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2)
+  const showSpk = SPEAKER_ON && m.id && ((m.duration_sec||0) >= 2 || !!m.speaker);
+  const spk = showSpk
     ? `<button class="spk-tag" data-id="${esc(m.id)}">${esc(spkLabel(m.speaker, m.speaker_score))}</button>` : '';
   return `<div class="history-item"><div class="meta"><span>${esc(fmtTime(m.timestamp))}</span><span>${esc(m.engine||'')}</span><span>${esc(m.duration_sec||0)}s</span></div><div style="display:flex;align-items:center;gap:8px"><span style="flex:1;min-width:0">${esc(m.text)}</span>${spk}</div></div>`;
 }
