@@ -30,6 +30,9 @@ class Transcript(Base):
     duration_sec = Column(Integer, default=0)
     audio_path = Column(String(500), nullable=True)
     engine = Column(String(50), default="aliyun")
+    # 声纹标注：姓名（"爸爸"等）；"__skip__" 表示这段混说、主动跳过
+    speaker = Column(String(64), nullable=True)
+    speaker_score = Column(String(16), nullable=True)
 
     def to_dict(self):
         return {
@@ -39,6 +42,8 @@ class Transcript(Base):
             "duration_sec": self.duration_sec,
             "audio_path": self.audio_path,
             "engine": self.engine,
+            "speaker": self.speaker,
+            "speaker_score": self.speaker_score,
         }
 
 
@@ -55,6 +60,17 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # 旧库平滑升级：create_all 不会给已存在的表加列
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(transcripts)")}
+        if "speaker" not in cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE transcripts ADD COLUMN speaker VARCHAR(64)"
+            )
+        if "speaker_score" not in cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE transcripts ADD COLUMN speaker_score VARCHAR(16)"
+            )
 
 
 def get_db() -> Session:
@@ -71,6 +87,8 @@ def save_transcript(
     audio_path: Optional[str] = None,
     engine: str = "aliyun",
     timestamp: Optional[datetime] = None,
+    speaker: Optional[str] = None,
+    speaker_score: Optional[str] = None,
 ) -> Transcript:
     """保存一条识别结果。
 
@@ -85,8 +103,34 @@ def save_transcript(
             audio_path=audio_path,
             engine=engine,
             timestamp=timestamp or datetime.utcnow(),
+            speaker=speaker,
+            speaker_score=speaker_score,
         )
         db.add(record)
+        db.commit()
+        db.refresh(record)
+        return record
+    finally:
+        db.close()
+
+
+def get_transcript(record_id: int) -> Optional[Transcript]:
+    db = SessionLocal()
+    try:
+        return db.query(Transcript).filter(Transcript.id == record_id).first()
+    finally:
+        db.close()
+
+
+def set_speaker(record_id: int, name: str, score: Optional[str] = None) -> Optional[Transcript]:
+    """标注说话人；name 为 None/空表示清除标注。"""
+    db = SessionLocal()
+    try:
+        record = db.query(Transcript).filter(Transcript.id == record_id).first()
+        if record is None:
+            return None
+        record.speaker = name or None
+        record.speaker_score = score if name else None
         db.commit()
         db.refresh(record)
         return record
