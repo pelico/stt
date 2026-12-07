@@ -454,7 +454,7 @@ async function deleteRtspHistory() {
     await api('/api/rtsp-history?url='+encodeURIComponent(url), {method:'DELETE'});
     await loadRtspHistory();
     toast('已删除历史地址');
-  } catch(e) { toast('删除失败'); }
+  } catch(e) { toast('删除失败：'+(e.message||'未知错误')); }
 }
 
 async function openSettings() {
@@ -499,11 +499,14 @@ async function fetchLogs(reset=false) {
         $('inline-log-body').insertAdjacentHTML('beforeend', line);
       }
       logAfter = d.last_id;
-      // Bound the inline buffer so long-running sessions stay lightweight.
+      // Bound both buffers so long-running sessions stay lightweight.
+      // Trimming from the front keeps chronological order intact.
       const ib = $('inline-log-body');
       while (ib.children.length > 400) ib.removeChild(ib.firstChild);
+      const b = $('log-body');
+      while (b.children.length > 1000) b.removeChild(b.firstChild);
       ib.scrollTop = ib.scrollHeight;
-      const b = $('log-body'); b.scrollTop = b.scrollHeight;
+      b.scrollTop = b.scrollHeight;
       applyLogFilter();
     }
     const h = await api('/api/health').catch(()=>null);

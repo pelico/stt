@@ -101,19 +101,24 @@ func (b *LogBuffer) rotate() {
 	}
 }
 
+// Since 返回 after 之后的至多 limit 条日志，以及「最后一条实际返回」的 ID。
+// 不能返回 b.nextID：当新日志多于 limit 时，未返回的条目会被前端当作已读
+// 永久跳过（日志断档）。没有任何新条目时原样返回 after。
 func (b *LogBuffer) Since(after int, limit int) ([]LogEntry, int) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]LogEntry, 0, limit)
+	last := after
 	for _, e := range b.entries {
 		if e.ID > after {
 			out = append(out, e)
+			last = e.ID
 			if len(out) >= limit {
 				break
 			}
 		}
 	}
-	return out, b.nextID
+	return out, last
 }
 
 func (b *LogBuffer) Clear() int {
