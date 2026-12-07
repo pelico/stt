@@ -72,6 +72,9 @@ type Settings struct {
 	SettingsPath       string
 	SaveAudio          bool
 	AudioDir           string
+	SpeakerEnabled     bool
+	SaveSegmentAudio   bool
+	SegmentAudioMax    int
 	AccessToken        string
 	AccessPassword     string
 	FFmpegPath         string
@@ -176,6 +179,9 @@ func LoadSettings() *Settings {
 		SettingsPath:       env("SETTINGS_PATH", "/data/settings.json"),
 		SaveAudio:          envBool("SAVE_AUDIO", false),
 		AudioDir:           env("AUDIO_DIR", "/data/audio"),
+		SpeakerEnabled:     envBool("SPEAKER_ENABLED", true),
+		SaveSegmentAudio:   envBool("SAVE_SEGMENT_AUDIO", true),
+		SegmentAudioMax:    envInt("SEGMENT_AUDIO_MAX", 200),
 		AccessToken:        env("ACCESS_TOKEN", ""),
 		AccessPassword:     env("ACCESS_PASSWORD", env("ACCESS_TOKEN", "")),
 		FFmpegPath:         env("FFMPEG_PATH", "ffmpeg"),
@@ -197,7 +203,7 @@ const (
 var fieldTypes = map[string]FieldType{
 	"rtsp_url": TypeString, "asr_engine": TypeString, "asr_model": TypeString,
 	"asr_language": TypeString, "dashscope_api_key": TypeString,
-	"access_password": TypeString,
+	"access_password":   TypeString,
 	"tencent_secret_id": TypeString, "tencent_secret_key": TypeString,
 	"tencent_region": TypeString, "openai_base_url": TypeString,
 	"openai_api_key": TypeString, "openai_model": TypeString,
@@ -215,8 +221,9 @@ var fieldTypes = map[string]FieldType{
 	"filter_noise_text": TypeBool, "filter_ignore_words": TypeString,
 	"save_rejected_audio": TypeBool, "asr_enabled": TypeBool,
 	"asr_schedule_enabled": TypeBool, "asr_start_time": TypeString, "asr_end_time": TypeString,
-	"stream_enabled": TypeBool,
-	"ffmpeg_denoise": TypeBool,
+	"stream_enabled":  TypeBool,
+	"ffmpeg_denoise":  TypeBool,
+	"speaker_enabled": TypeBool, "save_segment_audio": TypeBool, "segment_audio_max": TypeInt,
 }
 
 var secretFields = map[string]bool{
@@ -231,7 +238,7 @@ func defaults(s *Settings) map[string]any {
 	return map[string]any{
 		"rtsp_url": s.RTSPURL, "asr_engine": s.ASREngine, "asr_model": s.ASRModel,
 		"asr_language": s.ASRLanguage, "dashscope_api_key": s.DashScopeAPIKey,
-		"access_password": s.AccessPassword,
+		"access_password":   s.AccessPassword,
 		"tencent_secret_id": s.TencentSecretID, "tencent_secret_key": s.TencentSecretKey,
 		"tencent_region": s.TencentRegion, "openai_base_url": s.OpenAIBaseURL,
 		"openai_api_key": s.OpenAIAPIKey, "openai_model": s.OpenAIModel,
@@ -251,8 +258,10 @@ func defaults(s *Settings) map[string]any {
 		"filter_noise_text": s.FilterNoiseText, "filter_ignore_words": s.FilterIgnoreWords,
 		"save_rejected_audio": s.SaveRejectedAudio, "asr_enabled": s.ASREnabled,
 		"asr_schedule_enabled": s.ASRScheduleEnabled, "asr_start_time": s.ASRStartTime,
-		"stream_enabled": s.StreamEnabled,
-		"asr_end_time": s.ASREndTime,
+		"stream_enabled":  s.StreamEnabled,
+		"asr_end_time":    s.ASREndTime,
+		"speaker_enabled": s.SpeakerEnabled, "save_segment_audio": s.SaveSegmentAudio,
+		"segment_audio_max": s.SegmentAudioMax,
 	}
 }
 
