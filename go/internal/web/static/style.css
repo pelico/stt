@@ -220,3 +220,26 @@ label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 声纹标注：字幕行尾的说话人标签 + 弹出菜单 */
+.spk-tag {
+  flex: none; align-self: center; margin-left: auto;
+  font-size: 11px; line-height: 1; padding: 3px 7px; border-radius: 10px;
+  border: 1px dashed var(--border); color: var(--muted); background: transparent;
+  cursor: pointer; white-space: nowrap;
+}
+.spk-tag:hover { border-color: var(--accent); color: var(--text); }
+.spk-tag.named { border-style: solid; border-color: var(--green); color: var(--green); background: var(--green-soft); }
+.spk-tag.skipped { border-style: solid; }
+.spk-menu {
+  position: fixed; z-index: 80; min-width: 140px; padding: 4px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+.spk-menu button {
+  display: block; width: 100%; text-align: left; padding: 7px 9px;
+  font: inherit; font-size: 12px; color: var(--text); background: transparent;
+  border: 0; border-radius: 5px; cursor: pointer;
+}
+.spk-menu button:hover { background: var(--surface-2); }
+.spk-menu .muted { color: var(--muted); }

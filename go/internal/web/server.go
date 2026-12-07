@@ -1,11 +1,14 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,6 +48,7 @@ type Server struct {
 	logs     *diag.LogBuffer
 	metrics  *diag.ASRMetrics
 	dumps    *filter.AudioDump
+	segments *filter.SegmentDump
 	auth     *AuthGuard
 	streamer *stream.Streamer
 
@@ -87,6 +91,7 @@ func New(s *config.Settings) (*Server, error) {
 		logs:       logs,
 		metrics:    metrics,
 		dumps:      filter.NewAudioDump(s.AudioDir+"/rejected", s.RejectedAudioMax),
+		segments:   filter.NewSegmentDump(s.AudioDir+"/segments", s.SegmentAudioMax),
 		auth:       NewAuthGuard(s.AccessToken),
 		clients:    make(map[*WSClient]bool),
 		lastSlowRT: s.ASRSlowRTFactor,
@@ -239,6 +244,11 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 	}
 	text, err := engine.Recognize(pcm)
 	latency := time.Since(started).Seconds()
+	// 声纹：GCP 在转写响应里顺带返回 speaker（零额外请求/出站流量）。
+	var speaker, speakerScore string
+	if sa, ok := engine.(asr.SpeakerAware); ok {
+		speaker, speakerScore = sa.LastSpeaker()
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.asrFailures++
@@ -306,7 +316,12 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 			capturedAt = t
 		}
 	}
-	rec, err := s.history.Save(text, durationSec, cfg.Str("asr_engine"), capturedAt)
+	// 段音频落盘：标注时要用它向 GCP 注册声纹；短段不存（样本太差）。
+	audioPath := ""
+	if cfg.Bool("speaker_enabled") && cfg.Bool("save_segment_audio") && durationSec >= 2 {
+		audioPath = s.segments.Save(pcm)
+	}
+	rec, err := s.history.Save(text, durationSec, cfg.Str("asr_engine"), capturedAt, speaker, speakerScore, audioPath)
 	var timestamp string
 	var id any
 	if err != nil {
@@ -319,6 +334,7 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 	s.broadcast(map[string]any{
 		"type": "transcript", "text": text, "timestamp": timestamp,
 		"duration_sec": durationSec, "id": id,
+		"speaker": speaker, "speaker_score": speakerScore,
 	})
 	return true
 }
@@ -357,6 +373,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/login", s.handleLogin)
 	mux.HandleFunc("/api/logout", s.handleLogout)
 	mux.HandleFunc("/api/transcripts", s.handleTranscripts)
+	mux.HandleFunc("/api/transcripts/", s.handleTranscriptSpeaker) // /api/transcripts/{id}/speaker
+	mux.HandleFunc("/api/speakers", s.handleSpeakers)
 	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/rtsp-history", s.handleRTSPHistory)
 	mux.HandleFunc("/api/logs", s.handleLogs)
@@ -501,6 +519,183 @@ func (s *Server) handleTranscripts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total})
 }
 
+// speakerEndpoint 从运行时配置取 GCP 声纹端点（与转写同一 base_url）。
+func (s *Server) speakerEndpoint(path string) string {
+	base := strings.TrimRight(s.cfg.Str("openai_base_url"), "/")
+	if base == "" {
+		return ""
+	}
+	return base + path
+}
+
+// handleTranscriptSpeaker 给一条字幕标注说话人。
+// POST /api/transcripts/{id}/speaker  body: {"name":"爸爸" | "__skip__" | ""}
+// 注册成功/混说/清除后写回数据库并广播，前端实时栏同步。注册失败不影响识别流水线。
+func (s *Server) handleTranscriptSpeaker(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"detail": "method not allowed"})
+		return
+	}
+	if !s.cfg.Bool("speaker_enabled") {
+		writeJSON(w, 400, map[string]any{"detail": "声纹功能未启用"})
+		return
+	}
+	// /api/transcripts/{id}/speaker
+	rest := strings.TrimPrefix(r.URL.Path, "/api/transcripts/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[1] != "speaker" {
+		writeJSON(w, 404, map[string]any{"detail": "not found"})
+		return
+	}
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"detail": "invalid id"})
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"detail": "invalid JSON"})
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	runes := []rune(name)
+	if len(runes) > 64 {
+		name = string(runes[:64])
+	}
+	rec, err := s.history.Get(id)
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"detail": "记录不存在"})
+		return
+	}
+	score := ""
+	if name != "" && name != store.SpeakerSkip {
+		path := s.segments.Path(rec.AudioPath)
+		if path == "" {
+			writeJSON(w, 410, map[string]any{"detail": "该记录没有可用音频，无法注册声纹"})
+			return
+		}
+		if _, err := os.Stat(path); err != nil {
+			writeJSON(w, 410, map[string]any{"detail": "该记录的音频已过期，无法注册声纹"})
+			return
+		}
+		score, err = s.enrollSpeaker(name, path)
+		if err != nil {
+			s.log("ERROR", "声纹注册失败: %v", err)
+			writeJSON(w, 502, map[string]any{"detail": "声纹服务不可用: " + err.Error()})
+			return
+		}
+	}
+	updated, err := s.history.SetSpeaker(id, name, score)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.broadcast(map[string]any{
+		"type": "speaker", "id": id,
+		"speaker": updated.Speaker, "speaker_score": updated.SpeakerScore,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "speaker": updated.Speaker, "speaker_score": updated.SpeakerScore})
+}
+
+// enrollSpeaker 把本地段 WAV 发给 GCP /speaker/enroll，带与转写相同的 Bearer key。
+func (s *Server) enrollSpeaker(name, path string) (string, error) {
+	url := s.speakerEndpoint("/speaker/enroll")
+	if url == "" {
+		return "", fmt.Errorf("未配置 ASR 服务地址，无法使用声纹标注")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("name", name)
+	part, err := mp.CreateFormFile("file", "audio.wav")
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return "", err
+	}
+	_ = mp.Close()
+	req, err := http.NewRequest(http.MethodPost, url, &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
+	req.Header.Set("Content-Type", mp.FormDataContentType())
+	ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
+	defer cancel()
+	resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data))
+	}
+	var parsed struct {
+		Score any `json:"score"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", fmt.Errorf("bad_response: %w", err)
+	}
+	switch v := parsed.Score.(type) {
+	case string:
+		return strings.TrimSpace(v), nil
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), nil
+	}
+	return "", nil
+}
+
+// handleSpeakers GET /api/speakers —— 查询 GCP 声纹库名单；失败静默降级为空。
+func (s *Server) handleSpeakers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"detail": "method not allowed"})
+		return
+	}
+	if !s.cfg.Bool("speaker_enabled") {
+		writeJSON(w, 200, map[string]any{"names": []string{}})
+		return
+	}
+	url := s.speakerEndpoint("/speaker/list")
+	if url == "" {
+		writeJSON(w, 200, map[string]any{"names": []string{}})
+		return
+	}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"names": []string{}})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
+	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+	defer cancel()
+	resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+	if err != nil {
+		s.log("WARN", "读取声纹名单失败: %v", err)
+		writeJSON(w, 200, map[string]any{"names": []string{}})
+		return
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Names []string `json:"names"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&parsed) != nil {
+		writeJSON(w, 200, map[string]any{"names": []string{}})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"names": parsed.Names})
+}
+
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -593,7 +788,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status": "ok", "rtsp_url": s.cfg.Str("rtsp_url"), "asr_engine": s.cfg.Str("asr_engine"),
 		"engine_ready": s.cfg.EngineReady(), "asr_enabled": s.cfg.Bool("asr_enabled"),
-		"stream_enabled": s.cfg.Bool("stream_enabled"),
+		"stream_enabled":       s.cfg.Bool("stream_enabled"),
 		"asr_schedule_enabled": s.cfg.Bool("asr_schedule_enabled"),
 		"asr_start_time":       s.cfg.Str("asr_start_time"), "asr_end_time": s.cfg.Str("asr_end_time"),
 		"asr_active": s.cfg.ASRActive(), "asr_blocked": blocked,
@@ -604,6 +799,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"asr_timeout": s.settings.ASRTimeout, "asr_connect_timeout": s.settings.ASRConnectTimeout,
 		"asr_learned_rt": learnedRT, "asr_learned_overhead": learnedOH,
 		"asr_slow_ms": s.settings.ASRSlowMS, "log_file": logFile,
+		"speaker_enabled": s.cfg.Bool("speaker_enabled"),
 	})
 }
 

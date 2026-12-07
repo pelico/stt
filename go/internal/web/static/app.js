@@ -10,6 +10,88 @@ let settingsCache = null, historyPage = 1, historyPageSize = 20, historyTotal = 
 let audioCtx = null, audioBuf = [], audioPlaying = false, audioStarted = false, nextPlayTime = 0;
 const AUDIO_SR = 16000, AUDIO_CHUNK = 1920, AUDIO_PREROLL = 6400;
 
+// ---------- 声纹标注 ----------
+// 设计：GCP sensevoice 在转写响应里顺带返回 speaker；这里只做透传展示 + 顺手标注建库。
+// 事件委托挂在 document 上，历史列表重渲染后无需重新绑定。
+const SPEAKER_ON = true;
+let speakerNames = [], spkMenu = null;
+
+function spkLabel(name, score) {
+  if (!name) return '+ 说话人';
+  if (name === '__skip__') return '混说';
+  return name + (score ? ' ' + Math.round(parseFloat(score) * 100) + '%' : '');
+}
+function spkClass(name) { return 'spk-tag' + (name === '__skip__' ? ' skipped' : name ? ' named' : ''); }
+function refreshSpkTag(tag, msg) {
+  if (!tag) return;
+  tag.className = spkClass(msg.speaker);
+  tag.textContent = spkLabel(msg.speaker, msg.speaker_score);
+  tag.dataset.id = String(msg.id);
+  tag.title = msg.speaker ? '点击修改标注' : '点击标注说话人';
+}
+function applySpeakerUpdate(m) {
+  document.querySelectorAll('.spk-tag').forEach(tag => {
+    if (tag.dataset.id === String(m.id)) {
+      tag.className = spkClass(m.speaker);
+      tag.textContent = spkLabel(m.speaker, m.speaker_score);
+    }
+  });
+}
+function closeSpkMenu() { if (spkMenu) { spkMenu.remove(); spkMenu = null; } }
+async function openSpkMenu(anchor) {
+  closeSpkMenu();
+  const menu = document.createElement('div');
+  menu.className = 'spk-menu';
+  const rect = anchor.getBoundingClientRect();
+  menu.style.top = (rect.bottom + 4) + 'px';
+  menu.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - 150)) + 'px';
+  const all = speakerNames.slice().concat(['__new__', '__skip__', '__clear__']);
+  all.forEach(name => {
+    const b = document.createElement('button');
+    if (name === '__new__') { b.textContent = '＋ 新增成员…'; b.className = 'muted'; }
+    else if (name === '__skip__') { b.textContent = '× 这段混了，跳过'; b.className = 'muted'; }
+    else if (name === '__clear__') { b.textContent = '清除标注'; b.className = 'muted'; }
+    else b.textContent = name;
+    b.addEventListener('click', async e => {
+      e.stopPropagation();
+      let value = name;
+      if (name === '__new__') {
+        value = (window.prompt('成员称呼（如：爸爸）') || '').trim();
+        if (!value) return;
+      }
+      if (name === '__clear__') value = '';
+      await submitSpeaker(anchor, value);
+      closeSpkMenu();
+    });
+    menu.appendChild(b);
+  });
+  document.body.appendChild(menu);
+  spkMenu = menu;
+}
+async function submitSpeaker(anchor, name) {
+  const id = anchor.dataset.id;
+  try {
+    const data = await api('/api/transcripts/' + encodeURIComponent(id) + '/speaker', {
+      method: 'POST', body: JSON.stringify({ name }),
+    });
+    anchor.className = spkClass(data.speaker);
+    anchor.textContent = spkLabel(data.speaker, data.speaker_score);
+    if (name && name !== '__skip__' && !speakerNames.includes(name)) speakerNames.push(name);
+    toast(name === '__skip__' ? '已标记混说' : name ? '已标注：' + name : '已清除标注');
+  } catch (e) { toast('标注失败：' + (e.message || '未知错误')); }
+}
+async function loadSpeakerNames() {
+  try {
+    const d = await api('/api/speakers');
+    speakerNames = d.names || [];
+  } catch (e) { /* 声纹服务不可用时静默降级 */ }
+}
+document.addEventListener('click', e => {
+  const tag = e.target.closest && e.target.closest('.spk-tag');
+  if (tag) { e.stopPropagation(); openSpkMenu(tag); }
+  else closeSpkMenu();
+});
+
 async function api(path, opts={}) {
   const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
   if (r.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
@@ -46,6 +128,7 @@ function connectWS() {
     if (ev.data instanceof Blob) { ev.data.arrayBuffer().then(b=>{ if(listening&&audioCtx){const i16=new Int16Array(b);for(let i=0;i<i16.length;i++)audioBuf.push(i16[i]);} }); return; }
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     if (m.type === 'transcript') onTranscript(m);
+    else if (m.type === 'speaker') applySpeakerUpdate(m);
     else if (m.type === 'vad') onVAD(m);
     else if (m.type === 'asr_state') { setStatus(m.blocked ? '识别熔断' : '已连接', m.blocked ? 'err' : 'ok'); toast(m.blocked ? '识别服务连续失败，熔断 '+m.retry_in+'s' : '识别服务已恢复'); }
     else if (m.type === 'stream') { $('stream-state').textContent = m.paused ? '时段外挂起' : '运行中'; }
@@ -57,7 +140,10 @@ function onTranscript(m) {
   if (box.querySelector('.transcript-empty')) box.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'line new';
-  div.innerHTML = `<span class="time">${esc(fmtTime(m.timestamp))}</span><span class="text">${esc(m.text)}</span><span class="tag">${esc(m.duration_sec||0)}s</span>`;
+  div.innerHTML = `<span class="time">${esc(fmtTime(m.timestamp))}</span><span class="text">${esc(m.text)}</span>` +
+    (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2 ? `<button class="spk-tag" data-id="${esc(m.id)}"></button>` : '') +
+    `<span class="tag">${esc(m.duration_sec||0)}s</span>`;
+  if (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2) refreshSpkTag(div.querySelector('.spk-tag'), m);
   // newest first: prepend instead of append, keep viewport at top
   box.insertBefore(div, box.firstChild);
   box.scrollTop = 0;
@@ -74,7 +160,9 @@ function onTranscript(m) {
 }
 
 function transcriptItem(m) {
-  return `<div class="history-item"><div class="meta"><span>${esc(fmtTime(m.timestamp))}</span><span>${esc(m.engine||'')}</span><span>${esc(m.duration_sec||0)}s</span></div>${esc(m.text)}</div>`;
+  const spk = (SPEAKER_ON && m.id && (m.duration_sec||0) >= 2)
+    ? `<button class="spk-tag" data-id="${esc(m.id)}">${esc(spkLabel(m.speaker, m.speaker_score))}</button>` : '';
+  return `<div class="history-item"><div class="meta"><span>${esc(fmtTime(m.timestamp))}</span><span>${esc(m.engine||'')}</span><span>${esc(m.duration_sec||0)}s</span></div><div style="display:flex;align-items:center;gap:8px"><span style="flex:1;min-width:0">${esc(m.text)}</span>${spk}</div></div>`;
 }
 
 // 电平条、门限块、拖动条共用同一个 dBFS 坐标系，避免拖动后门限块与电平条错位。
@@ -335,6 +423,11 @@ const FIELDS = [
     ['asr_merge_gap_sec','段合并间隔 (s)','range','0 关闭，摊薄每请求固定开销'],
     ['asr_merge_max_sec','合并块上限 (s)','number','10-120'],
   ]],
+  ['声纹标注', [
+    ['speaker_enabled','启用声纹识别与标注','bool','需 GCP 服务在转写响应里返回 speaker'],
+    ['save_segment_audio','保存语音段用于注册','bool','标注成员时回送该段音频到 GCP 注册'],
+    ['segment_audio_max','段音频保留上限（条）','number','1-2000，按数量滚动清理'],
+  ]],
   ['过滤与时段', [
     ['filter_noise_text','过滤语气词/幻觉短词','bool',null],
     ['filter_ignore_words','噪音词黑名单','text','逗号分隔'],
@@ -532,6 +625,7 @@ function applyLogFilter() {
 
 function init() {
   connectWS(); fetchHealth(); loadHistory();
+  if (SPEAKER_ON) loadSpeakerNames();
   fetchLogs(true);
   // sync the quick threshold slider + stream switcher from persisted settings
   api('/api/settings').then(d=>{
