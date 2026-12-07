@@ -62,6 +62,8 @@ type Server struct {
 
 	lastSlowRT   float64
 	lastRTUpdate time.Time
+	spkPrefix    string // GCP 声纹路由命中的前缀（"" 或 "/v1"），首次命中后缓存
+	spkPrefixMu  sync.Mutex
 	ctx          context.Context
 	cancel       context.CancelFunc
 }
@@ -519,13 +521,32 @@ func (s *Server) handleTranscripts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total})
 }
 
-// speakerEndpoint 从运行时配置取 GCP 声纹端点（与转写同一 base_url）。
-func (s *Server) speakerEndpoint(path string) string {
+// speakerEndpoint 返回声纹端点候选 URL 列表。
+// GCP 部署的声纹路由带 /v1 前缀（/v1/speaker/enroll），而转写路由不带；
+// base_url 的配置因部署而异，所以 404 时自动换前缀重试，并把命中的前缀缓存下来。
+func (s *Server) speakerEndpoint(path string) []string {
 	base := strings.TrimRight(s.cfg.Str("openai_base_url"), "/")
 	if base == "" {
-		return ""
+		return nil
 	}
-	return base + path
+	if strings.HasSuffix(base, "/v1") {
+		// base 已含 /v1，两种拼法等价，无需缓存
+		return []string{base + path}
+	}
+	s.spkPrefixMu.Lock()
+	pref := s.spkPrefix
+	s.spkPrefixMu.Unlock()
+	if pref == "/v1" {
+		return []string{base + "/v1" + path, base + path}
+	}
+	return []string{base + path, base + "/v1" + path}
+}
+
+// rememberSpeakerPrefix 记录命中的声纹路由前缀（"" 或 "/v1"）。
+func (s *Server) rememberSpeakerPrefix(prefix string) {
+	s.spkPrefixMu.Lock()
+	s.spkPrefix = prefix
+	s.spkPrefixMu.Unlock()
 }
 
 // handleTranscriptSpeaker 给一条字幕标注说话人。
@@ -599,10 +620,11 @@ func (s *Server) handleTranscriptSpeaker(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"ok": true, "speaker": updated.Speaker, "speaker_score": updated.SpeakerScore})
 }
 
-// enrollSpeaker 把本地段 WAV 发给 GCP /speaker/enroll，带与转写相同的 Bearer key。
+// enrollSpeaker 把本地段 WAV 发给 GCP /v1/speaker/enroll，带与转写相同的 Bearer key。
+// 路由前缀不确定（/v1 或不带），404 时自动换一个候选并缓存命中项。
 func (s *Server) enrollSpeaker(name, path string) (string, error) {
-	url := s.speakerEndpoint("/speaker/enroll")
-	if url == "" {
+	candidates := s.speakerEndpoint("/speaker/enroll")
+	if len(candidates) == 0 {
 		return "", fmt.Errorf("未配置 ASR 服务地址，无法使用声纹标注")
 	}
 	f, err := os.Open(path)
@@ -610,50 +632,63 @@ func (s *Server) enrollSpeaker(name, path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	var body bytes.Buffer
-	mp := multipart.NewWriter(&body)
-	_ = mp.WriteField("name", name)
-	part, err := mp.CreateFormFile("file", "audio.wav")
+	wav, err := io.ReadAll(f)
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(part, f); err != nil {
-		return "", err
+	var lastErr error
+	for _, url := range candidates {
+		var body bytes.Buffer
+		mp := multipart.NewWriter(&body)
+		_ = mp.WriteField("name", name)
+		part, err := mp.CreateFormFile("file", "audio.wav")
+		if err != nil {
+			return "", err
+		}
+		if _, err := part.Write(wav); err != nil {
+			return "", err
+		}
+		_ = mp.Close()
+		req, err := http.NewRequest(http.MethodPost, url, &body)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
+		req.Header.Set("Content-Type", mp.FormDataContentType())
+		ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
+		resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == 404 {
+			lastErr = fmt.Errorf("http_404: %s", string(data))
+			continue
+		}
+		if resp.StatusCode != 200 {
+			return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data))
+		}
+		var parsed struct {
+			Score any `json:"score"`
+		}
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			return "", fmt.Errorf("bad_response: %w", err)
+		}
+		if strings.HasSuffix(url, "/v1/speaker/enroll") {
+			s.rememberSpeakerPrefix("/v1")
+		}
+		switch v := parsed.Score.(type) {
+		case string:
+			return strings.TrimSpace(v), nil
+		case float64:
+			return strconv.FormatFloat(v, 'f', -1, 64), nil
+		}
+		return "", nil
 	}
-	_ = mp.Close()
-	req, err := http.NewRequest(http.MethodPost, url, &body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
-	req.Header.Set("Content-Type", mp.FormDataContentType())
-	ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
-	defer cancel()
-	resp, err := (&http.Client{}).Do(req.WithContext(ctx))
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data))
-	}
-	var parsed struct {
-		Score any `json:"score"`
-	}
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return "", fmt.Errorf("bad_response: %w", err)
-	}
-	switch v := parsed.Score.(type) {
-	case string:
-		return strings.TrimSpace(v), nil
-	case float64:
-		return strconv.FormatFloat(v, 'f', -1, 64), nil
-	}
-	return "", nil
+	return "", lastErr
 }
 
 // handleSpeakers GET /api/speakers —— 查询 GCP 声纹库名单；失败静默降级为空。
@@ -666,34 +701,47 @@ func (s *Server) handleSpeakers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"names": []string{}})
 		return
 	}
-	url := s.speakerEndpoint("/speaker/list")
-	if url == "" {
+	candidates := s.speakerEndpoint("/speaker/list")
+	if len(candidates) == 0 {
 		writeJSON(w, 200, map[string]any{"names": []string{}})
 		return
 	}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
+	var names []string
+	ok := false
+	for _, url := range candidates {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
+		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+		cancel()
+		if err != nil {
+			s.log("WARN", "读取声纹名单失败: %v", err)
+			continue
+		}
+		var parsed struct {
+			Names []string `json:"names"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&parsed)
+		resp.Body.Close()
+		if resp.StatusCode == 404 {
+			continue // 换下一个前缀候选
+		}
+		if resp.StatusCode == 200 && err == nil {
+			names, ok = parsed.Names, true
+			if strings.HasSuffix(url, "/v1/speaker/list") {
+				s.rememberSpeakerPrefix("/v1")
+			}
+			break
+		}
+	}
+	if !ok {
 		writeJSON(w, 200, map[string]any{"names": []string{}})
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
-	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
-	defer cancel()
-	resp, err := (&http.Client{}).Do(req.WithContext(ctx))
-	if err != nil {
-		s.log("WARN", "读取声纹名单失败: %v", err)
-		writeJSON(w, 200, map[string]any{"names": []string{}})
-		return
-	}
-	defer resp.Body.Close()
-	var parsed struct {
-		Names []string `json:"names"`
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&parsed) != nil {
-		writeJSON(w, 200, map[string]any{"names": []string{}})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"names": parsed.Names})
+	writeJSON(w, 200, map[string]any{"names": names})
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
