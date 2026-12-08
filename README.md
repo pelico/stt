@@ -4,6 +4,8 @@
 
 专为玩客云等 **armv7l** 低性能设备设计：设备端只做音频抓取和转发，识别在云端完成。
 
+> **ℹ️ 当前正式版本为 Go 版**（`go/` 目录）：自 2026-12 起，根目录 `Dockerfile` / `docker-compose.yml` 构建与部署的均为 Go 版；`ghcr.io/pelico/stt:latest` 即 Go 多架构镜像（linux/amd64 + linux/arm/v7）。功能与 Python 版完全对齐并额外支持拉流开关、VAD 引擎选择（弱设备可用纯能量模式）、口令运行时管理、延迟动态预测等。资源占用约为 Python 版的 1/3 内存、1/3 CPU、1/10 镜像体积。`app/` 下的 Python 版保留作历史参考，不再维护；Go 版细节见 [`go/README.md`](go/README.md)。
+
 ## 功能
 
 - 接入 go2rtc 等输出的 RTSP 流
@@ -233,6 +235,10 @@ docker exec rtsp-stt sh -c "grep -E 'read_timeout|慢请求|熔断' /data/logs/s
 
 ## 自行构建
 
+从仓库根目录构建 Go 版（与 go/Dockerfile 等价）：
+
 ```bash
 docker buildx build --platform linux/amd64,linux/arm/v7 -t stt .
 ```
+
+Python 历史版本的构建方式见 git 历史（`app/` 目录保留但已不再维护）。
