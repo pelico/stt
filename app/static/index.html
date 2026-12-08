@@ -253,6 +253,44 @@
   ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
   .empty { color: #64748b; text-align: center; padding: 40px 16px; font-size: 13px; }
 
+  /* 声纹标注：每条字幕行尾的说话人标签 */
+  .spk-tag {
+    flex: none;
+    margin-left: auto;
+    align-self: center;
+    font-size: 11px;
+    line-height: 1;
+    padding: 3px 7px;
+    border-radius: 10px;
+    border: 1px dashed #475569;
+    color: #94a3b8;
+    background: transparent;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .spk-tag:hover { border-color: #60a5fa; color: #cbd5e1; }
+  .spk-tag.named { border-style: solid; border-color: #10b981; color: #6ee7b7; background: #064e3b33; }
+  .spk-tag.skipped { border-style: solid; border-color: #64748b; color: #94a3b8; }
+  .spk-menu {
+    position: absolute;
+    z-index: 20;
+    min-width: 130px;
+    padding: 4px;
+    background: #1e293b;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    box-shadow: 0 8px 24px #0008;
+  }
+  .spk-menu button {
+    display: block; width: 100%; text-align: left;
+    padding: 6px 8px; font-size: 12px;
+    color: #e2e8f0; background: transparent; border: 0; border-radius: 4px;
+    cursor: pointer;
+  }
+  .spk-menu button:hover { background: #334155; }
+  .spk-menu .sep { height: 1px; background: #475569; margin: 4px 2px; }
+  .spk-menu .muted { color: #94a3b8; }
+
   /* 日志面板 */
   .log-mask {
     position: fixed;
@@ -922,6 +960,8 @@ function connectWS() {
     if (msg.type === 'transcript') {
       addLiveItem(msg);
       prependHistoryItem(msg);
+    } else if (msg.type === 'speaker') {
+      applySpeakerUpdate(msg);
     } else if (msg.type === 'vad') {
       updateVad(msg);
     } else if (msg.type === 'stream') {
@@ -977,13 +1017,113 @@ function fmtTime(iso) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
 }
 
+const SPEAKER_ON = true;
+let speakerNames = [];
+let spkMenu = null;
+
+function spkLabel(name, score) {
+  if (!name) return '+ 说话人';
+  if (name === '__skip__') return '混说';
+  return name + (score ? ' ' + Math.round(parseFloat(score) * 100) + '%' : '');
+}
+
 function buildItem(msg, cls) {
   const div = document.createElement('div');
   div.className = cls;
   div.innerHTML = '<div class="time"></div><div class="text"></div>';
   div.querySelector('.time').textContent = fmtTime(msg.timestamp);
   div.querySelector('.text').textContent = msg.text;
+  if (SPEAKER_ON && msg.id && msg.duration_sec >= 2) {
+    const tag = document.createElement('button');
+    tag.className = 'spk-tag' + (msg.speaker === '__skip__' ? ' skipped' : msg.speaker ? ' named' : '');
+    tag.dataset.id = String(msg.id);
+    tag.textContent = spkLabel(msg.speaker, msg.speaker_score);
+    tag.title = msg.speaker ? '点击修改标注' : '点击标注说话人';
+    tag.addEventListener('click', (e) => { e.stopPropagation(); openSpkMenu(tag, msg); });
+    div.appendChild(tag);
+  }
   return div;
+}
+
+function closeSpkMenu() {
+  if (spkMenu) { spkMenu.remove(); spkMenu = null; }
+}
+
+async function openSpkMenu(anchor, msg) {
+  closeSpkMenu();
+  const menu = document.createElement('div');
+  menu.className = 'spk-menu';
+  const rect = anchor.getBoundingClientRect();
+  menu.style.top = (rect.bottom + 4) + 'px';
+  menu.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - 150)) + 'px';
+  const opts = speakerNames.length ? speakerNames.slice() : [];
+  const all = opts.concat(['__new__', '__skip__', '__clear__']);
+  all.forEach(name => {
+    const b = document.createElement('button');
+    if (name === '__new__') {
+      b.textContent = '＋ 新增成员…';
+      b.className = 'muted';
+    } else if (name === '__skip__') {
+      b.textContent = '× 这段混了，跳过';
+      b.className = 'muted';
+    } else if (name === '__clear__') {
+      b.textContent = '清除标注';
+      b.className = 'muted';
+    } else {
+      b.textContent = name;
+    }
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      let value = name;
+      if (name === '__new__') {
+        value = (window.prompt('成员称呼（如：爸爸）') || '').trim();
+        if (!value) return;
+      }
+      if (name === '__clear__') value = '';
+      await submitSpeaker(msg, value, anchor);
+      closeSpkMenu();
+    });
+    menu.appendChild(b);
+  });
+  document.body.appendChild(menu);
+  spkMenu = menu;
+}
+
+async function submitSpeaker(msg, name, anchor) {
+  try {
+    const res = await apiFetch('/api/transcripts/' + msg.id + '/speaker', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || '标注失败');
+    anchor.className = 'spk-tag' + (name === '__skip__' ? ' skipped' : name ? ' named' : '');
+    anchor.textContent = spkLabel(data.speaker, data.speaker_score);
+    if (name && name !== '__skip__' && !speakerNames.includes(name)) speakerNames.push(name);
+    showToast(name === '__skip__' ? '已标记混说' : name ? '已标注：' + name : '已清除标注');
+  } catch (e) {
+    showToast('标注失败：' + e.message, true);
+  }
+}
+
+function applySpeakerUpdate(msg) {
+  document.querySelectorAll('.spk-tag').forEach(tag => {
+    if (tag.dataset.id === String(msg.id)) {
+      tag.className = 'spk-tag' + (msg.speaker === '__skip__' ? ' skipped' : msg.speaker ? ' named' : '');
+      tag.textContent = spkLabel(msg.speaker, msg.speaker_score);
+    }
+  });
+}
+
+document.addEventListener('click', closeSpkMenu);
+
+async function loadSpeakerNames() {
+  try {
+    const res = await apiFetch('/api/speakers');
+    const data = await res.json();
+    speakerNames = data.names || [];
+  } catch (e) { /* 声纹服务不可用时静默降级 */ }
 }
 
 function addLiveItem(msg) {
@@ -1470,6 +1610,7 @@ document.addEventListener('keydown', (e) => {
 /* 初始化 */
 connectWS();
 loadHistory();
+loadSpeakerNames();
 loadSettings().catch(() => {});
 // 定时同步识别状态，让时段切换（进入/离开时间段）自动反映到按钮上
 setInterval(async () => {

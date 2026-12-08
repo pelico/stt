@@ -150,6 +150,12 @@ class Settings(BaseSettings):
     save_rejected_audio: bool = False
     rejected_audio_max: int = 50
 
+    # 声纹标注：自动保存识别成功的语音段，供日后标注建档。
+    # 默认开启（越早攒样本越值钱）；关闭后新段落无法标注声纹。
+    speaker_enabled: bool = True
+    save_segment_audio: bool = True
+    segment_audio_max: int = 200
+
     # 可选访问口令（空=不启用）。启用后 /api/* 与 /ws 需带该口令
     access_token: str = ""
 

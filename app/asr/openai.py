@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import time
+from typing import Optional
 from urllib.parse import urlsplit
 
 import requests
@@ -42,6 +43,10 @@ class OpenAISR(BaseASR):
         # （约 0.3~0.5s）；对端空闲断开时 urllib3 会自动换新连接，
         # 极小概率的陈旧连接失败由队列的重试机制兜底。
         self._session = requests.Session()
+        # 声纹：上一段转写响应里附带的说话人（由 GCP sensevoice 顺带返回）。
+        # 用属性而非改 recognize 返回类型，保持三个引擎接口一致。
+        self.last_speaker: Optional[str] = None
+        self.last_speaker_score: Optional[str] = None
 
     def _predict(self, duration: float) -> float:
         """预计总耗时 = 时长 × 实时率 + 固定开销。
@@ -100,10 +105,19 @@ class OpenAISR(BaseASR):
             latency = time.monotonic() - started
             resp.raise_for_status()
             try:
-                text = (resp.json().get("text") or "").strip()
+                payload = resp.json()
+                text = (payload.get("text") or "").strip()
+                # 服务端可选附带声纹结果；普通 OpenAI 兼容服务没有这两字段
+                spk = (payload.get("speaker") or "").strip()
+                # 服务端未识别时回 "unknown"，界面上不显示（留白让用户标注）
+                self.last_speaker = None if spk in ("", "unknown") else spk
+                score = payload.get("speaker_score")
+                self.last_speaker_score = str(score) if score is not None else None
             except ValueError:
                 # 某些兼容服务直接返回纯文本
                 text = resp.text.strip()
+                self.last_speaker = None
+                self.last_speaker_score = None
 
             slow = latency > slow_threshold_s
             # 自学习：用实测耗时修正实时率（扣掉固定开销后除以时长），

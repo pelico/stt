@@ -46,6 +46,36 @@ def _prune(folder: str, keep: int):
         logger.warning("清理被过滤音频失败: %s", e)
 
 
+def save_segment(pcm: bytes) -> Optional[str]:
+    """保存识别成功的语音段，供声纹标注时回送 GCP 注册。
+
+    返回相对文件名（存进 transcripts.audio_path），没有配置目录时返回 None。
+    段音频比 rejected 更有价值（真实说话样本），但仍按数量上限清理，
+    避免 SD 卡无限堆积。
+    """
+    if not pcm:
+        return None
+    try:
+        folder = os.path.join(settings.audio_dir, "segments")
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        name = f"{stamp}.wav"
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(_to_wav(pcm))
+        _prune(folder, max(1, int(settings.segment_audio_max)))
+        return name
+    except Exception as e:
+        logger.warning("保存段音频失败（不影响识别）: %s", e)
+        return None
+
+
+def segment_path(name: str) -> Optional[str]:
+    """把 audio_path 文件名还原成绝对路径，防目录穿越。"""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return None
+    return os.path.join(settings.audio_dir, "segments", os.path.basename(name))
+
+
 def dump_rejected(pcm: bytes, reason: str = "rejected") -> Optional[str]:
     """同步写一个 WAV，返回文件名；调用方应放到线程里执行。"""
     if not pcm:
