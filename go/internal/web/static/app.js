@@ -257,6 +257,7 @@ async function commitThreshold() {
 }
 
 async function fetchHealth() {
+  if (document.hidden) return; // 页面在后台时暂停轮询
   try {
     const h = await api('/api/health');
     const d = h.diagnostics || {};
@@ -605,8 +606,6 @@ async function fetchLogs(reset=false) {
       b.scrollTop = b.scrollHeight;
       applyLogFilter();
     }
-    const h = await api('/api/health').catch(()=>null);
-    if (h) $('log-diag').textContent = `调用 ${h.diagnostics?.calls||0} · 成功 ${h.diagnostics?.success||0} · 失败 ${h.diagnostics?.failed||0} · 积压 ${h.queue_backlog||0}`;
   } catch(e) {}
 }
 
@@ -641,7 +640,7 @@ function init() {
   $('rtsp-switch').addEventListener('change', switchStream);
   $('rtsp-switch-edit').onclick = openSettings;
   syncThresholdMarker();
-  setInterval(fetchHealth, 5000);
+  setInterval(fetchHealth, 30000); // health 轮询降频：30s 一次（页面隐藏时跳过）
   setInterval(fetchLogs, 1500);
   $('listen-btn').onclick = toggleListen;
   $('asr-toggle').onclick = toggleASR;
