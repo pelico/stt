@@ -26,11 +26,21 @@ function spkClass(name) {
   if (name && name !== '__skip__') c += ' ' + spkColorClass(name);
   return c;
 }
-// 不同说话人固定分配不同淡色：名字哈希 → 8 色板，同名同色、跨刷新稳定
+// 不同说话人分配不同淡色：名字哈希打底 + 已用色去重（分配结果存 localStorage），
+// 同名同色、跨刷新稳定；≤8 人时保证互不撞色（纯哈希会撞，比如「月月」「悠悠」都落在 0 号色）
+let spkColorMap = {};
+try { spkColorMap = JSON.parse(localStorage.getItem('spkColors') || '{}') || {}; } catch { spkColorMap = {}; }
 function spkColorClass(name) {
-  let h = 0;
-  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return 'spk-c' + (h % 8);
+  if (spkColorMap[name] === undefined) {
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    let idx = h % 8;
+    const used = new Set(Object.values(spkColorMap));
+    if (used.has(idx)) for (let k = 0; k < 8; k++) if (!used.has(k)) { idx = k; break; }
+    spkColorMap[name] = idx;
+    try { localStorage.setItem('spkColors', JSON.stringify(spkColorMap)); } catch {}
+  }
+  return 'spk-c' + spkColorMap[name];
 }
 function refreshSpkTag(tag, msg) {
   if (!tag) return;
@@ -122,8 +132,8 @@ function setStatus(text, level='') {
 
 function connectWS() {
   const token = new URLSearchParams(location.search).get('token') || '';
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws${token ? '?token='+encodeURIComponent(token) : ''}`);
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws${token ? '?token='+encodeURIComponent(token) : ''}`);
   ws.onopen = () => { setStatus('已连接', 'ok'); fetchHealth(); };
   ws.onclose = () => { setStatus('重连中…', 'warn'); setTimeout(connectWS, 2000); };
   ws.onerror = () => setStatus('连接异常', 'err');
