@@ -298,8 +298,13 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 	if slow {
 		slowMark = "⚠"
 	}
-	s.log("INFO", "[ASR] req#%d ASR结果 %s %.2fs/预测%.1fs | %d字: %s",
-		reqID, slowMark, latency, predicted, len([]rune(text)), truncate(text, 80))
+	// 声纹识别结果：GCP 返回 unknown 或未启用时显示 -，便于排查「为什么一直没名字」。
+	spkLabel := "-"
+	if speaker != "" {
+		spkLabel = speaker + "(" + speakerScore + ")"
+	}
+	s.log("INFO", "[ASR] req#%d ASR结果 %s %.2fs/预测%.1fs | 说话人=%s | %d字: %s",
+		reqID, slowMark, latency, predicted, spkLabel, len([]rune(text)), truncate(text, 80))
 
 	if text == "" {
 		return true
