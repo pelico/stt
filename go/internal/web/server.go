@@ -643,55 +643,71 @@ func (s *Server) enrollSpeaker(name, path string) (string, error) {
 	}
 	var lastErr error
 	for _, url := range candidates {
-		var body bytes.Buffer
-		mp := multipart.NewWriter(&body)
-		_ = mp.WriteField("name", name)
-		part, err := mp.CreateFormFile("file", "audio.wav")
-		if err != nil {
-			return "", err
+		// 跨境链路偶发抖动：响应截断/连接中断时 GCP 侧日志仍是 200，但客户端拿到半截 JSON。
+		// 注册接口可重复调用（重复样本无害），同一端点最多重试 3 次。
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+			}
+			var body bytes.Buffer
+			mp := multipart.NewWriter(&body)
+			_ = mp.WriteField("name", name)
+			part, err := mp.CreateFormFile("file", "audio.wav")
+			if err != nil {
+				return "", err
+			}
+			if _, err := part.Write(wav); err != nil {
+				return "", err
+			}
+			_ = mp.Close()
+			req, err := http.NewRequest(http.MethodPost, url, &body)
+			if err != nil {
+				return "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
+			req.Header.Set("Content-Type", mp.FormDataContentType())
+			ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
+			resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+			cancel()
+			if err != nil {
+				lastErr = fmt.Errorf("请求失败(第%d次): %w", attempt+1, err)
+				continue
+			}
+			data, rerr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if rerr != nil {
+				lastErr = fmt.Errorf("响应传输中断(第%d次,已读%d字节): %w", attempt+1, len(data), rerr)
+				continue
+			}
+			if resp.StatusCode == 404 {
+				lastErr = fmt.Errorf("http_404: %s", string(data))
+				break // 路由前缀不对，换下一个候选
+			}
+			if resp.StatusCode != 200 {
+				if resp.StatusCode >= 500 {
+					lastErr = fmt.Errorf("http_%d(第%d次): %s", resp.StatusCode, attempt+1, string(data))
+					continue // GCP 重启/过载等临时故障，可重试
+				}
+				return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data)) // 4xx 是确定性错误，不重试
+			}
+			var parsed struct {
+				Score any `json:"score"`
+			}
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				lastErr = fmt.Errorf("响应不完整(第%d次,长度%d): %w", attempt+1, len(data), err)
+				continue
+			}
+			if strings.HasSuffix(url, "/v1/speaker/enroll") {
+				s.rememberSpeakerPrefix("/v1")
+			}
+			switch v := parsed.Score.(type) {
+			case string:
+				return strings.TrimSpace(v), nil
+			case float64:
+				return strconv.FormatFloat(v, 'f', -1, 64), nil
+			}
+			return "", nil
 		}
-		if _, err := part.Write(wav); err != nil {
-			return "", err
-		}
-		_ = mp.Close()
-		req, err := http.NewRequest(http.MethodPost, url, &body)
-		if err != nil {
-			return "", err
-		}
-		req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
-		req.Header.Set("Content-Type", mp.FormDataContentType())
-		ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
-		resp, err := (&http.Client{}).Do(req.WithContext(ctx))
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == 404 {
-			lastErr = fmt.Errorf("http_404: %s", string(data))
-			continue
-		}
-		if resp.StatusCode != 200 {
-			return "", fmt.Errorf("http_%d: %s", resp.StatusCode, string(data))
-		}
-		var parsed struct {
-			Score any `json:"score"`
-		}
-		if err := json.Unmarshal(data, &parsed); err != nil {
-			return "", fmt.Errorf("bad_response: %w", err)
-		}
-		if strings.HasSuffix(url, "/v1/speaker/enroll") {
-			s.rememberSpeakerPrefix("/v1")
-		}
-		switch v := parsed.Score.(type) {
-		case string:
-			return strings.TrimSpace(v), nil
-		case float64:
-			return strconv.FormatFloat(v, 'f', -1, 64), nil
-		}
-		return "", nil
 	}
 	return "", lastErr
 }
