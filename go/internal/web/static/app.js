@@ -21,7 +21,17 @@ function spkLabel(name, score) {
   if (name === '__skip__') return '混说';
   return name + (score ? ' ' + Math.round(parseFloat(score) * 100) + '%' : '');
 }
-function spkClass(name) { return 'spk-tag' + (name === '__skip__' ? ' skipped' : name ? ' named' : ''); }
+function spkClass(name) {
+  let c = 'spk-tag' + (name === '__skip__' ? ' skipped' : name ? ' named' : '');
+  if (name && name !== '__skip__') c += ' ' + spkColorClass(name);
+  return c;
+}
+// 不同说话人固定分配不同淡色：名字哈希 → 8 色板，同名同色、跨刷新稳定
+function spkColorClass(name) {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return 'spk-c' + (h % 8);
+}
 function refreshSpkTag(tag, msg) {
   if (!tag) return;
   tag.className = spkClass(msg.speaker);
@@ -142,8 +152,9 @@ function onTranscript(m) {
   div.className = 'line new';
   // 短段（<2s）没落盘不能注册声纹，但 GCP 照样返回判断结果——有名字就必须显示
   const showSpk = SPEAKER_ON && m.id && ((m.duration_sec||0) >= 2 || !!m.speaker);
-  div.innerHTML = `<span class="time">${esc(fmtTime(m.timestamp))}</span><span class="text">${esc(m.text)}</span>` +
+  div.innerHTML = `<span class="time">${esc(fmtTime(m.timestamp))}</span>` +
     (showSpk ? `<button class="spk-tag" data-id="${esc(m.id)}"></button>` : '') +
+    `<span class="text">${esc(m.text)}</span>` +
     `<span class="tag">${esc(m.duration_sec||0)}s</span>`;
   if (showSpk) refreshSpkTag(div.querySelector('.spk-tag'), m);
   // newest first: prepend instead of append, keep viewport at top
@@ -164,8 +175,8 @@ function onTranscript(m) {
 function transcriptItem(m) {
   const showSpk = SPEAKER_ON && m.id && ((m.duration_sec||0) >= 2 || !!m.speaker);
   const spk = showSpk
-    ? `<button class="spk-tag" data-id="${esc(m.id)}">${esc(spkLabel(m.speaker, m.speaker_score))}</button>` : '';
-  return `<div class="history-item"><div class="meta"><span>${esc(fmtTime(m.timestamp))}</span><span>${esc(m.engine||'')}</span><span>${esc(m.duration_sec||0)}s</span></div><div style="display:flex;align-items:center;gap:8px"><span style="flex:1;min-width:0">${esc(m.text)}</span>${spk}</div></div>`;
+    ? `<button class="${esc(spkClass(m.speaker))}" data-id="${esc(m.id)}">${esc(spkLabel(m.speaker, m.speaker_score))}</button>` : '';
+  return `<div class="history-item"><div class="meta"><span>${esc(fmtTime(m.timestamp))}</span><span>${esc(m.engine||'')}</span><span>${esc(m.duration_sec||0)}s</span></div><div style="display:flex;align-items:center;gap:8px">${spk}<span style="flex:1;min-width:0">${esc(m.text)}</span></div></div>`;
 }
 
 // 电平条、门限块、拖动条共用同一个 dBFS 坐标系，避免拖动后门限块与电平条错位。
@@ -585,6 +596,7 @@ function openLogs() { $('log-panel').classList.add('show'); $('log-mask').classL
 function closeLogs() { $('log-panel').classList.remove('show'); $('log-mask').classList.remove('show'); }
 
 async function fetchLogs(reset=false) {
+  if (document.hidden && !reset) return; // 页面在后台时暂停轮询
   if (logPaused && !reset) return;
   if (reset) { logAfter = 0; $('log-body').innerHTML=''; $('inline-log-body').innerHTML=''; }
   try {
@@ -641,7 +653,7 @@ function init() {
   $('rtsp-switch-edit').onclick = openSettings;
   syncThresholdMarker();
   setInterval(fetchHealth, 30000); // health 轮询降频：30s 一次（页面隐藏时跳过）
-  setInterval(fetchLogs, 1500);
+  setInterval(fetchLogs, 3000);   // 日志轮询降频：1.5s→3s（页面隐藏时跳过）
   $('listen-btn').onclick = toggleListen;
   $('asr-toggle').onclick = toggleASR;
   $('stream-toggle').onclick = toggleStream;

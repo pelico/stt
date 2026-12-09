@@ -221,9 +221,9 @@ label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
-/* 声纹标注：字幕行尾的说话人标签 + 弹出菜单 */
+/* 声纹标注：字幕行时间后的说话人标签 + 弹出菜单 */
 .spk-tag {
-  flex: none; align-self: center; margin-left: auto;
+  flex: none; align-self: center;
   font-size: 11px; line-height: 1; padding: 3px 7px; border-radius: 10px;
   border: 1px dashed var(--border); color: var(--muted); background: transparent;
   cursor: pointer; white-space: nowrap;
@@ -231,6 +231,15 @@ label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
 .spk-tag:hover { border-color: var(--accent); color: var(--text); }
 .spk-tag.named { border-style: solid; border-color: var(--green); color: var(--green); background: var(--green-soft); }
 .spk-tag.skipped { border-style: solid; }
+/* 按说话人名字哈希分配的淡色系（浅色主题），同名同色 */
+.spk-tag.spk-c0 { border-color:#9db9f5; background:#e8f0fe; color:#2e5fd9; }
+.spk-tag.spk-c1 { border-color:#8ed9b8; background:#e6f6ef; color:#0f9d6e; }
+.spk-tag.spk-c2 { border-color:#ecc98c; background:#fdf3e0; color:#b06f08; }
+.spk-tag.spk-c3 { border-color:#c9a8ee; background:#f3e8fd; color:#7a3fd1; }
+.spk-tag.spk-c4 { border-color:#eea7a7; background:#fdeaea; color:#c43a3a; }
+.spk-tag.spk-c5 { border-color:#93cede; background:#e0f4f7; color:#0a7f92; }
+.spk-tag.spk-c6 { border-color:#eda3c6; background:#fdeef4; color:#c4377f; }
+.spk-tag.spk-c7 { border-color:#b9cc90; background:#eef2e6; color:#5f7d1f; }
 .spk-menu {
   position: fixed; z-index: 80; min-width: 140px; padding: 4px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
@@ -243,3 +252,15 @@ label.check input { width: 16px; height: 16px; accent-color: var(--accent); }
 }
 .spk-menu button:hover { background: var(--surface-2); }
 .spk-menu .muted { color: var(--muted); }
+
+/* 暗色主题下的说话人淡色变体 */
+@media (prefers-color-scheme: dark) {
+  .spk-tag.spk-c0 { border-color:#33518f; background:#223052; color:#8fb0ff; }
+  .spk-tag.spk-c1 { border-color:#2b6a51; background:#17352b; color:#5fd0a4; }
+  .spk-tag.spk-c2 { border-color:#7a5a24; background:#3a2c14; color:#e8b45c; }
+  .spk-tag.spk-c3 { border-color:#5c3f94; background:#2f2447; color:#b893ef; }
+  .spk-tag.spk-c4 { border-color:#8f3d3d; background:#3d1f1f; color:#ef8f8f; }
+  .spk-tag.spk-c5 { border-color:#2b6a77; background:#143439; color:#6ecfe0; }
+  .spk-tag.spk-c6 { border-color:#8f3d64; background:#3d1f30; color:#ef8fc0; }
+  .spk-tag.spk-c7 { border-color:#4e6428; background:#263016; color:#b0d465; }
+}
