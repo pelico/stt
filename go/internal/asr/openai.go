@@ -72,11 +72,20 @@ func (o *OpenAI) Recognize(pcm []byte) (string, error) {
 		_ = mp.WriteField("language", lang)
 	}
 	_ = mp.WriteField("response_format", "json")
-	part, err := mp.CreateFormFile("file", "audio.wav")
+	// 跨境链路上 GCP 出站流量(TCP ACK/重传)随入站字节线性增长：先把 16k PCM 压成
+	// Opus(24k voip) 再上传，实测减量 ~90%；ffmpeg 失败自动回退 WAV 不影响可用性。
+	audio := EncodeOpus16k(pcm)
+	audioName := "audio.wav"
+	if audio == nil {
+		audio = PCMToWAV(pcm, 16000)
+	} else {
+		audioName = "audio.opus"
+	}
+	part, err := mp.CreateFormFile("file", audioName)
 	if err != nil {
 		return "", err
 	}
-	if _, err := part.Write(PCMToWAV(pcm, 16000)); err != nil {
+	if _, err := part.Write(audio); err != nil {
 		return "", err
 	}
 	_ = mp.Close()

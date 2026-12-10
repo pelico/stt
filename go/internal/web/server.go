@@ -625,6 +625,9 @@ func (s *Server) handleTranscriptSpeaker(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"ok": true, "speaker": updated.Speaker, "speaker_score": updated.SpeakerScore})
 }
 
+// sharedHTTP 供声纹注册/名单等低频外呼复用连接，避免每次调用都新建 TLS 连接池。
+var sharedHTTP = &http.Client{}
+
 // enrollSpeaker 把本地段 WAV 发给 GCP /v1/speaker/enroll，带与转写相同的 Bearer key。
 // 路由前缀不确定（/v1 或不带），404 时自动换一个候选并缓存命中项。
 func (s *Server) enrollSpeaker(name, path string) (string, error) {
@@ -667,7 +670,7 @@ func (s *Server) enrollSpeaker(name, path string) (string, error) {
 			req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
 			req.Header.Set("Content-Type", mp.FormDataContentType())
 			ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
-			resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+			resp, err := sharedHTTP.Do(req.WithContext(ctx))
 			cancel()
 			if err != nil {
 				lastErr = fmt.Errorf("请求失败(第%d次): %w", attempt+1, err)
@@ -736,7 +739,7 @@ func (s *Server) handleSpeakers(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
 		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
-		resp, err := (&http.Client{}).Do(req.WithContext(ctx))
+		resp, err := sharedHTTP.Do(req.WithContext(ctx))
 		cancel()
 		if err != nil {
 			s.log("WARN", "读取声纹名单失败: %v", err)
