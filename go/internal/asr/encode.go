@@ -3,7 +3,6 @@ package asr
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os/exec"
 	"strings"
 	"sync/atomic"
