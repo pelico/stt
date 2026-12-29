@@ -23,6 +23,7 @@ import (
 	"github.com/pelico/stt-go/internal/config"
 	"github.com/pelico/stt-go/internal/diag"
 	"github.com/pelico/stt-go/internal/filter"
+	"github.com/pelico/stt-go/internal/push"
 	"github.com/pelico/stt-go/internal/store"
 	"github.com/pelico/stt-go/internal/stream"
 )
@@ -51,6 +52,7 @@ type Server struct {
 	segments *filter.SegmentDump
 	auth     *AuthGuard
 	streamer *stream.Streamer
+	chatPush *push.ChatPusher
 
 	mu              sync.RWMutex
 	clients         map[*WSClient]bool
@@ -99,6 +101,7 @@ func New(s *config.Settings) (*Server, error) {
 		lastSlowRT: s.ASRSlowRTFactor,
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
+	srv.chatPush = push.NewChatPusher(cfg, srv.log)
 	return srv, nil
 }
 
@@ -107,6 +110,7 @@ func (s *Server) log(level, format string, args ...any) {
 }
 
 func (s *Server) Start() {
+	s.chatPush.Start()
 	s.rtspHist.Add(s.cfg.Str("rtsp_url"))
 	s.cfg.Subscribe(func(changed []string) {
 		for _, k := range changed {
@@ -118,6 +122,20 @@ func (s *Server) Start() {
 			}
 			if k == "queue_mode" {
 				s.log("WARN", "识别队列模式已变更，需重启容器后生效")
+			}
+			switch k {
+			case "push_chat_enabled":
+				if s.cfg.Bool("push_chat_enabled") {
+					s.log("INFO", "聊天室转发已开启，识别结果将推送到房间「%s」", s.cfg.Str("push_chat_room"))
+				} else {
+					s.chatPush.Reset()
+					s.log("INFO", "聊天室转发已关闭")
+				}
+			case "push_chat_broker":
+				s.chatPush.Reset()
+				s.log("INFO", "聊天室转发地址已变更，下一条结果将重新连接")
+			case "push_chat_room":
+				s.log("INFO", "聊天室转发房间已改为「%s」", s.cfg.Str("push_chat_room"))
 			}
 			if k == "access_password" {
 				s.auth.SetPassword(s.cfg.Str("access_password"))
@@ -146,6 +164,9 @@ func (s *Server) Start() {
 
 func (s *Server) Close() {
 	s.cancel()
+	if s.chatPush != nil {
+		s.chatPush.Close()
+	}
 	if s.streamer != nil {
 		s.streamer.Stop()
 	}
@@ -343,6 +364,10 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 		"duration_sec": durationSec, "id": id,
 		"speaker": speaker, "speaker_score": speakerScore,
 	})
+	// 转发到 111daohang 聊天室（异步队列，不影响识别主链路；未开启时为空操作）。
+	if s.chatPush != nil {
+		s.chatPush.Push(text)
+	}
 	return true
 }
 
@@ -850,6 +875,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.settings.LogFileEnabled {
 		logFile = s.settings.LogFilePath
 	}
+	pushLastError := ""
+	if s.chatPush != nil {
+		pushLastError = s.chatPush.LastError()
+	}
 	learnedRT, learnedOH := -1.0, -1.0
 	s.engineMu.Lock()
 	if sp, ok := s.engine.(asr.SlowPredictor); ok {
@@ -871,7 +900,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"asr_timeout": s.settings.ASRTimeout, "asr_connect_timeout": s.settings.ASRConnectTimeout,
 		"asr_learned_rt": learnedRT, "asr_learned_overhead": learnedOH,
 		"asr_slow_ms": s.settings.ASRSlowMS, "log_file": logFile,
-		"speaker_enabled": s.cfg.Bool("speaker_enabled"),
+		"speaker_enabled":      s.cfg.Bool("speaker_enabled"),
+		"push_chat_enabled":    s.cfg.Bool("push_chat_enabled"),
+		"push_chat_connected":  s.chatPush != nil && s.chatPush.Connected(),
+		"push_chat_room":       s.cfg.Str("push_chat_room"),
+		"push_chat_last_error": pushLastError,
 	})
 }
 

@@ -55,6 +55,21 @@ HTTP_PORT=8000 DB_PATH=./data/asr.db SETTINGS_PATH=./data/settings.json ./stt
 - `FFMPEG_PATH`（默认 `ffmpeg`）
 - `AUDIO_DIR`（默认 `/data/audio`）
 - `ACCESS_PASSWORD`（页面访问口令，与 `ACCESS_TOKEN` 等效，也可运行时在设置里修改）
+- `PUSH_CHAT_ENABLED` / `PUSH_CHAT_ROOM` / `PUSH_CHAT_NICK` / `PUSH_CHAT_BROKER`（转发到 111daohang 聊天室，默认关闭；也可在网页设置里改）
+
+## 转发到 111daohang 聊天室
+
+识别通过噪音过滤并入库的每句文字，可实时转发到导航站 `yychat-chat` 聊天室：
+
+- 协议与聊天室页面完全一致：MQTT over WebSocket（默认 `wss://broker.emqx.io:8084/mqtt`），
+  主题 `trae-chat-v1/<safeRoom>`，消息 `{"type":"chat","id":"stt-...","nick":"摄像头","text":"...","t":...}`；
+- 房间名按聊天页同一规则转换：非 `[A-Za-z0-9_-]` 字符替换为 `-`，最多 32 字符，空则 `lobby`
+  （默认房间「悠悠的聊天室」→ 主题 `trae-chat-v1/------`）；
+- 网页「⚙ 设置 → 转发到聊天室」可开关并修改房间名/昵称/服务地址，保存即热生效，配置持久化到 `/data/settings.json`；
+- 推送走独立队列 + 后台单协程，连不上 broker 只记 WARN 日志，不会阻塞识别与入库；`/api/health` 返回
+  `push_chat_enabled` / `push_chat_connected` / `push_chat_room` / `push_chat_last_error`；
+- 聊天室基于公共 MQTT（QoS 0、无 retained、无历史库）：**只有当前在房间里的人能看到推送**，
+  不在房间时推送的消息之后进入不会补发。
 
 ## 前端快捷入口
 

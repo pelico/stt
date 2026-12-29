@@ -453,6 +453,12 @@ const FIELDS = [
     ['save_segment_audio','保存语音段用于注册','bool','标注成员时回送该段音频到 GCP 注册'],
     ['segment_audio_max','段音频保留上限（条）','number','1-2000，按数量滚动清理'],
   ]],
+  ['转发到聊天室', [
+    ['push_chat_enabled','启用转发推送','bool','识别通过的每句文字实时推送到导航站聊天室（仅在线可见，不存历史）'],
+    ['push_chat_room','聊天室名称','text','与导航站聊天室输入的房间名一致（默认：悠悠的聊天室）'],
+    ['push_chat_nick','推送昵称','text','聊天室里显示的发件人名称'],
+    ['push_chat_broker','MQTT 服务地址','text','与聊天室页面一致，一般不用改'],
+  ]],
   ['过滤与时段', [
     ['filter_noise_text','过滤语气词/幻觉短词','bool',null],
     ['filter_ignore_words','噪音词黑名单','text','逗号分隔'],

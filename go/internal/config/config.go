@@ -77,6 +77,10 @@ type Settings struct {
 	SegmentAudioMax    int
 	AccessToken        string
 	AccessPassword     string
+	PushChatEnabled    bool
+	PushChatRoom       string
+	PushChatNick       string
+	PushChatBroker     string
 	FFmpegPath         string
 	FFmpegTimeout      int
 	LogLevel           string
@@ -184,6 +188,10 @@ func LoadSettings() *Settings {
 		SegmentAudioMax:    envInt("SEGMENT_AUDIO_MAX", 200),
 		AccessToken:        env("ACCESS_TOKEN", ""),
 		AccessPassword:     env("ACCESS_PASSWORD", env("ACCESS_TOKEN", "")),
+		PushChatEnabled:    envBool("PUSH_CHAT_ENABLED", false),
+		PushChatRoom:       env("PUSH_CHAT_ROOM", "悠悠的聊天室"),
+		PushChatNick:       env("PUSH_CHAT_NICK", "摄像头"),
+		PushChatBroker:     env("PUSH_CHAT_BROKER", "wss://broker.emqx.io:8084/mqtt"),
 		FFmpegPath:         env("FFMPEG_PATH", "ffmpeg"),
 		FFmpegTimeout:      envInt("FFMPEG_TIMEOUT", 20),
 		LogLevel:           env("LOG_LEVEL", "INFO"),
@@ -224,6 +232,8 @@ var fieldTypes = map[string]FieldType{
 	"stream_enabled":  TypeBool,
 	"ffmpeg_denoise":  TypeBool,
 	"speaker_enabled": TypeBool, "save_segment_audio": TypeBool, "segment_audio_max": TypeInt,
+	"push_chat_enabled": TypeBool, "push_chat_room": TypeString, "push_chat_nick": TypeString,
+	"push_chat_broker": TypeString,
 }
 
 var secretFields = map[string]bool{
@@ -262,6 +272,8 @@ func defaults(s *Settings) map[string]any {
 		"asr_end_time":    s.ASREndTime,
 		"speaker_enabled": s.SpeakerEnabled, "save_segment_audio": s.SaveSegmentAudio,
 		"segment_audio_max": s.SegmentAudioMax,
+		"push_chat_enabled": s.PushChatEnabled, "push_chat_room": s.PushChatRoom,
+		"push_chat_nick": s.PushChatNick, "push_chat_broker": s.PushChatBroker,
 	}
 }
 
@@ -278,6 +290,25 @@ func validate(key string, raw any) (any, error) {
 		sv := strings.TrimSpace(fmt.Sprint(raw))
 		if key == "vad_engine" && sv != "webrtc" && sv != "energy" {
 			return nil, fmt.Errorf("vad_engine 只能是 webrtc 或 energy")
+		}
+		if key == "push_chat_room" && sv == "" {
+			return nil, fmt.Errorf("聊天室名称不能为空")
+		}
+		if key == "push_chat_nick" && sv == "" {
+			return nil, fmt.Errorf("推送昵称不能为空")
+		}
+		if key == "push_chat_broker" {
+			lower := strings.ToLower(sv)
+			ok := false
+			for _, p := range []string{"ws://", "wss://", "tcp://", "ssl://", "tls://", "mqtt://", "mqtts://"} {
+				if strings.HasPrefix(lower, p) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return nil, fmt.Errorf("push_chat_broker 需以 ws:// wss:// tcp:// ssl:// mqtt:// mqtts:// 开头")
+			}
 		}
 		return sv, nil
 	case TypeInt:

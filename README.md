@@ -12,6 +12,7 @@
 - VAD 静音检测，只在有人说话时识别（节省额度）
 - 多识别引擎可切换：阿里云百炼 / 腾讯云一句话识别 / OpenAI 兼容接口
 - **Web 设置页**：RTSP 地址、引擎密钥、VAD 灵敏度在线调整，保存后立即生效
+- **转发到 111daohang 聊天室**：识别通过的每句文字可实时推送到导航站聊天室（与聊天室页面同一 MQTT 主题与消息格式），设置页可配开关/房间名/推送昵称/服务地址；仅实时可见，公共 MQTT 不存历史，进入房间前推送的消息不会补发
 - SQLite 历史记录持久化，支持搜索
 - WebSocket 实时字幕
 - **实时播放**：点页面上的「▶ 播放」可直接收听摄像头声音，再点「⏹ 停止播放」关闭，无需等识别
@@ -136,6 +137,10 @@ Web 设置保存在 `/data/settings.json`（容器内），因此 `-v ./data:/da
 | `SAVE_REJECTED_AUDIO` | `false` | 把被过滤片段存成 WAV 供回听（调试用） |
 | `REJECTED_AUDIO_MAX` | `50` | 留证文件最多保留个数 |
 | `ACCESS_TOKEN` | 空 | 访问口令，空=不启用 |
+| `PUSH_CHAT_ENABLED` | `false` | 启用转发：把识别通过的每句文字推到 111daohang 聊天室（也可在 Web 设置页开关） |
+| `PUSH_CHAT_ROOM` | `悠悠的聊天室` | 目标聊天室名称，需与导航站聊天页输入的房间名一致（非 ASCII 字符按聊天页规则替换为 `-`） |
+| `PUSH_CHAT_NICK` | `摄像头` | 推送消息在聊天室里显示的昵称 |
+| `PUSH_CHAT_BROKER` | `wss://broker.emqx.io:8084/mqtt` | MQTT 服务地址，与导航站聊天室页面保持一致，一般不用改 |
 | `ASR_ENABLED` | `true` | 识别总开关 |
 | `ASR_SCHEDULE_ENABLED` | `false` | 是否只在指定时段识别 |
 | `ASR_START_TIME` | `08:00` | 识别时段开始（容器本地时间，见 `TZ`） |
