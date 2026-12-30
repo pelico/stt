@@ -15,7 +15,7 @@ import (
 
 var timeRE = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
-// Settings holds environment-only settings (mirror of Python config.Settings).
+// Settings holds environment-only settings.
 type Settings struct {
 	RTSPURL            string
 	ASREngine          string

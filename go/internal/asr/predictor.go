@@ -42,7 +42,7 @@ type LatencyPredictor struct {
 	slowSec   float64
 }
 
-// NewLatencyPredictor 从配置构造；缺省值与 Python 版一致。
+// NewLatencyPredictor 从配置构造。
 func NewLatencyPredictor(cfg Config) *LatencyPredictor {
 	cfgRT := cfg.Float("asr_slow_rt_factor")
 	if cfgRT < 0.1 {

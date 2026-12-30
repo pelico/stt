@@ -367,7 +367,7 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) stream.SegmentOutco
 		"duration_sec": durationSec, "id": id,
 		"speaker": speaker, "speaker_score": speakerScore,
 	})
-	// 转发到 111daohang 聊天室（异步队列，不影响识别主链路；未开启时为空操作）。
+	// 转发到 MQTT 聊天室（异步队列，不影响识别主链路；未开启时为空操作）。
 	if s.chatPush != nil {
 		s.chatPush.Push(text)
 	}

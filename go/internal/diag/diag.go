@@ -219,7 +219,7 @@ func (m *ASRMetrics) Snapshot() map[string]any {
 	}
 }
 
-// DescribeException maps Go errors to actionable diagnostics (mirrors Python describe_exception).
+// DescribeException maps Go errors to actionable diagnostics.
 func DescribeException(err error, statusCode int) (code, detail, hint string) {
 	msg := err.Error()
 	lower := strings.ToLower(msg)

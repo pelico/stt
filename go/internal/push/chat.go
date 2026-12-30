@@ -1,6 +1,6 @@
 // Package push forwards finalized speech-to-text results to external surfaces.
 //
-// Chat push targets the browser chat room shipped with the 111daohang nav site:
+// Chat push targets a browser chat room page:
 // the page talks MQTT over WebSocket to broker.emqx.io and listens on topic
 // "trae-chat-v1/<room>", rendering any JSON message shaped like
 // {"type":"chat","id":...,"nick":...,"text":...,"t":...}.
@@ -35,7 +35,7 @@ const (
 // becomes '-'. Keep both sides in sync or pushed lines land on another topic.
 var safeRoomRE = regexp.MustCompile(`[^a-zA-Z0-9_\-]`)
 
-// ChatMessage is the wire format understood by yychat-chat/index.html.
+// ChatMessage is the wire format understood by the chat room frontend.
 type ChatMessage struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
