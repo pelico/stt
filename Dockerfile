@@ -1,5 +1,4 @@
 # Go 版 RTSP STT —— 纯 Go 静态二进制，无 cgo、无 gcc。
-# 自 2026-12 起 Go 版为本仓库正式版本（app/ 下的 Python 版仅作历史参考）。
 # 多架构镜像由 GitHub Actions（.github/workflows/ghcr-image.yml）自动构建；
 # 本文件供从仓库根目录手动构建使用，与 go/Dockerfile 等价（context 为仓库根）。
 # 构建：docker buildx build --platform linux/amd64,linux/arm/v7 -t stt-go .

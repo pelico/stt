@@ -1,4 +1,4 @@
-# Go 版部署（自 2026-12 起为本仓库正式版本，Python 版见 app/，仅作历史参考）。
+# RTSP STT 部署（Go 版，多架构镜像由 GitHub Actions 自动构建）。
 # 多架构镜像由 GitHub Actions 自动构建（linux/amd64 + linux/arm/v7）。
 services:
   stt:
@@ -35,8 +35,8 @@ services:
       # - OPENAI_BASE_URL=       # openai 兼容接口地址
       # - OPENAI_API_KEY=
       # - OPENAI_MODEL=sensevoice-small
-      # - ACCESS_TOKEN=          # 页面访问口令（也可运行时在设置里改）
-      # - PUSH_CHAT_ENABLED=true # 转发识别结果到 111daohang 聊天室（默认关，也可在网页设置里开）
+      # - ACCESS_PASSWORD=change-me # 页面访问口令（也可运行时在设置里改）
+      # - PUSH_CHAT_ENABLED=false # 转发识别结果到 MQTT 聊天室（默认关，见 README 隐私警告）
       # - PUSH_CHAT_ROOM=悠悠的聊天室
       # - PUSH_CHAT_NICK=摄像头
       # 队列模式：durable=完整优先（默认，重启不丢）/ realtime=实时优先
