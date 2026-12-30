@@ -43,9 +43,21 @@ type State struct {
 	QFail          int     `json:"qfail"`
 }
 
+// SegmentOutcome 描述一段（或合并的一批）语音送交识别后的处理结果。
+type SegmentOutcome int
+
+const (
+	// SegmentDone 已处理完毕（入库/空结果/被过滤），可以从队列删除。
+	SegmentDone SegmentOutcome = iota
+	// SegmentRetry 识别失败，需要重试并计入失败次数。
+	SegmentRetry
+	// SegmentDefer 本次没有真正发起识别（熔断中/引擎未就绪），不计失败次数，稍后重试。
+	SegmentDefer
+)
+
 // Callbacks connects the streamer to the rest of the app.
 type Callbacks struct {
-	OnSpeechSegment   func(pcm []byte, wallISO string) bool
+	OnSpeechSegment   func(pcm []byte, wallISO string) SegmentOutcome
 	OnVADState        func(State)
 	OnAudioFrame      func(frame []byte)
 	ShouldStream      func() bool
@@ -760,11 +772,23 @@ func (s *Streamer) putPCM(pcm []byte) {
 	s.mu.Unlock()
 }
 
+// consume 按当前 queue_mode 启动对应的消费循环；queue_mode 热切换后旧循环
+// 退出、自动进入新模式，不需要重启容器（以前只在启动时选一次模式，热改后
+// 识别会直接停掉）。
 func (s *Streamer) consume(ctx context.Context) {
-	if s.Mode() == "durable" {
-		s.consumeDurable(ctx)
-	} else {
-		s.consumeRealtime(ctx)
+	for ctx.Err() == nil {
+		prev := s.Mode()
+		if prev == "durable" {
+			s.consumeDurable(ctx)
+		} else {
+			s.consumeRealtime(ctx)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if cur := s.Mode(); cur != prev {
+			s.cb.Log("INFO", "识别队列模式已切换为 %s（即时生效）", cur)
+		}
 	}
 }
 
@@ -772,6 +796,9 @@ func (s *Streamer) consumeDurable(ctx context.Context) {
 	cfg := s.cb.Config
 	q := s.cb.Queue
 	for ctx.Err() == nil {
+		if s.Mode() != "durable" {
+			return
+		}
 		if !cfg.Bool("asr_enabled") {
 			select {
 			case <-time.After(2 * time.Second):
@@ -844,13 +871,21 @@ func (s *Streamer) consumeDurable(ctx context.Context) {
 				m.SetQueueContext(ctxParts)
 			}
 		}
-		done := s.cb.OnSpeechSegment(pcm, wallISO)
-		if done {
+		switch s.cb.OnSpeechSegment(pcm, wallISO) {
+		case SegmentDone:
 			s.mu.Lock()
 			s.doneTotal += len(batch)
 			s.mu.Unlock()
 			_ = q.DeleteMany(ids)
-		} else {
+		case SegmentDefer:
+			// 熔断/引擎未就绪：本次并没有真正发起识别，不能计入失败次数，
+			// 否则默认 5 次重试会在服务宕机几分钟内把积压语音全部丢弃。
+			select {
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+				return
+			}
+		default: // SegmentRetry
 			maxAttempts := cfg.Int("queue_max_attempts")
 			removed, _ := q.BumpMany(ids, maxAttempts)
 			s.mu.Lock()
@@ -878,34 +913,50 @@ func (s *Streamer) consumeDurable(ctx context.Context) {
 func (s *Streamer) consumeRealtime(ctx context.Context) {
 	cfg := s.cb.Config
 	for ctx.Err() == nil {
+		if s.Mode() != "realtime" {
+			return
+		}
 		select {
 		case item := <-s.rtQueue:
-			age := time.Since(item.createdAt).Seconds()
-			s.mu.Lock()
-			s.lagSec = age
-			s.mu.Unlock()
-			maxAge := cfg.Int("asr_max_queue_age")
-			if maxAge > 0 && age > float64(maxAge) {
+			for {
+				age := time.Since(item.createdAt).Seconds()
 				s.mu.Lock()
-				s.staleDropped++
-				s.failTotal++
+				s.lagSec = age
 				s.mu.Unlock()
-				if time.Since(s.lastStaleLog) >= 10*time.Second {
-					s.lastStaleLog = time.Now()
-					s.cb.Log("WARN", "实时模式：丢弃 %.0f 秒前的语音段", age)
+				maxAge := cfg.Int("asr_max_queue_age")
+				if maxAge > 0 && age > float64(maxAge) {
+					s.mu.Lock()
+					s.staleDropped++
+					s.failTotal++
+					s.mu.Unlock()
+					if time.Since(s.lastStaleLog) >= 10*time.Second {
+						s.lastStaleLog = time.Now()
+						s.cb.Log("WARN", "实时模式：丢弃 %.0f 秒前的语音段", age)
+					}
+					break
 				}
-				continue
+				outcome := s.cb.OnSpeechSegment(item.pcm, "")
+				if outcome == SegmentDefer {
+					// 熔断/引擎未就绪：不丢弃也不计失败，稍后重试同一段
+					select {
+					case <-time.After(2 * time.Second):
+					case <-ctx.Done():
+						return
+					}
+					continue
+				}
+				s.mu.Lock()
+				if outcome == SegmentDone {
+					s.doneTotal++
+				} else {
+					s.failTotal++
+				}
+				s.mu.Unlock()
+				break
 			}
-			done := s.cb.OnSpeechSegment(item.pcm, "")
-			s.mu.Lock()
-			if done {
-				s.doneTotal++
-			} else {
-				s.failTotal++
-			}
-			s.mu.Unlock()
 		case <-ctx.Done():
 			return
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }

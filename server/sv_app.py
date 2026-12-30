@@ -39,6 +39,8 @@ v3.2 改进（2026-11-12，可切换小模型）：
 import asyncio
 import ctypes
 import glob
+import hashlib
+import json
 import logging
 import os
 import re
@@ -52,7 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import sherpa_onnx
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -148,6 +150,105 @@ _pool = ThreadPoolExecutor(max_workers=SV_WORKERS, thread_name_prefix="asr")
 # 客户端超时重试会在这里堆积成活锁（超时→重试→排队→更慢→再超时）。
 # 排队数超上限直接回 503，客户端收到后按退避节奏重发，不再白挂连接。
 SV_MAX_PENDING = max(1, int(os.environ.get("SV_MAX_PENDING", "3")))
+
+# ---- 访问鉴权（v3.2, 2026-11-14）：仅放行 Authorization: Bearer <SV_API_KEY> ----
+# 空 SV_API_KEY = 不启用鉴权（向后兼容）。/health、/models 不校验。
+SV_API_KEY = os.environ.get("SV_API_KEY", "").strip()
+
+
+async def _check_auth(request: Request) -> None:
+    if not SV_API_KEY:
+        return
+    if request.headers.get("authorization", "") != f"Bearer {SV_API_KEY}":
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+# ---- 声纹（v3.3, 2026-12-07）：CAM++ 192 维 embedding，注册/比对 ----
+# 声纹库存 JSON：{name: [embedding, ...]}，多段取平均后比对。
+# 延迟加载 extractor：只用声纹时才占 ~30MB RSS，不影响纯转写路径。
+SV_SPEAKER_MODEL = os.environ.get("SV_SPEAKER_MODEL", "").strip()
+SV_SPEAKER_DB = os.environ.get("SV_SPEAKER_DB", "/home/administrator/sensevoice/models/campplus/voiceprints.json")
+SV_SPEAKER_THRESHOLD = float(os.environ.get("SV_SPEAKER_THRESHOLD", "0.45"))
+_speaker_ext = None
+_speaker_lock = threading.Lock()
+
+
+def _load_speaker():
+    global _speaker_ext
+    if not SV_SPEAKER_MODEL:
+        return None
+    if _speaker_ext is None:
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=SV_SPEAKER_MODEL, num_threads=1, provider="cpu"
+        )
+        _speaker_ext = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+        logger.info("声纹模型已加载: %s", SV_SPEAKER_MODEL)
+    return _speaker_ext
+
+
+def _load_db() -> dict:
+    try:
+        with open(SV_SPEAKER_DB, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+
+
+def _save_db(data: dict) -> None:
+    os.makedirs(os.path.dirname(SV_SPEAKER_DB) or ".", exist_ok=True)
+    tmp = SV_SPEAKER_DB + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, SV_SPEAKER_DB)
+
+
+def _embedding(samples) -> list:
+    ext = _load_speaker()
+    if ext is None:
+        raise RuntimeError("声纹功能未启用（未配置 SV_SPEAKER_MODEL）")
+    stream = ext.create_stream()
+    stream.accept_waveform(16000, samples)
+    while ext.is_ready(stream):
+        emb = ext.compute(stream)
+    return [float(x) for x in emb]
+
+
+def _cos(a: list, b: list) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _identify(emb: list):
+    """返回 (姓名, 相似度)；低于阈值或空库返回 (None, best_score)。"""
+    db = _load_db()
+    best_name, best = None, 0.0
+    for name, embs in db.items():
+        if not embs:
+            continue
+        avg = [sum(col) / len(embs) for col in zip(*embs)]
+        score = _cos(emb, avg)
+        if score > best:
+            best, best_name = score, name
+    if best < SV_SPEAKER_THRESHOLD:
+        return None, best
+    return best_name, best
+
+
+async def _read_samples(file: UploadFile):
+    """读上传音频为 16k float32（复用主流程的 WAV 快路径）。"""
+    raw = await file.read()
+    import io
+    with wave.open(io.BytesIO(raw), "rb") as w:
+        rate = w.getframerate()
+        pcm = w.readframes(w.getnframes())
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if rate != 16000:
+        raise ValueError("声纹注册需要 16kHz 单声道 WAV，当前 %dHz" % rate)
+    return samples
+
+
 _pending = 0
 _pending_lock = threading.Lock()
 
@@ -182,12 +283,16 @@ def list_models():
 
 @app.get("/health")
 def health():
+    # 注意：/health 不校验鉴权且经 caddy 的 /stt/* 暴露在公网，只能放存活/性能指标，
+    # 不要返回已注册声纹的姓名等隐私信息（需要名单请走带鉴权的 /speaker/list）。
     return {
         "status": "ok",
         "workers": SV_WORKERS,
         "asr_type": ASR_TYPE,
         "pending": _pending,
         "rt_factor": round(_rt_ema["v"], 2) if _rt_ema["n"] else None,
+        "speaker_enabled": bool(SV_SPEAKER_MODEL),
+        "speaker_count": len(_load_db()) if SV_SPEAKER_MODEL else 0,
     }
 
 
@@ -202,7 +307,7 @@ def _to_wav16k(src: str) -> str:
     return dst
 
 
-def _read_samples(path: str):
+def _read_wav_file(path: str):
     with wave.open(path, "rb") as w:
         rate = w.getframerate()
         raw = w.readframes(w.getnframes())
@@ -247,22 +352,43 @@ def _direct_wav_samples(path: str):
     return None
 
 
-def _transcribe_sync(src: str) -> str:
-    """完整的转码 + 推理 + 过滤流水线，在线程池里跑（CPU 密集）。"""
+def _sf_read_16k(src: str):
+    """FLAC/Opus 等上传格式经 libsndfile 免子进程解码（soundfile 自带 libsndfile）。
+
+    读不动或采样率不是 16k 时返回 (None, rate=None)，交给 ffmpeg 兜底。"""
+    try:
+        import soundfile as sf
+        data, rate = sf.read(src, dtype="float32")
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if rate != 16000:
+            return None, rate
+        return data.astype(np.float32), rate
+    except Exception:
+        return None, None
+
+
+def _transcribe_sync(src: str):
+    """完整的转码 + 推理 + 过滤流水线，在线程池里跑（CPU 密集）。
+
+    返回 (text, rate, samples)：samples 传回给声纹顺带比对复用，避免二次解码。
+    解码优先级：WAV 快路径 → libsndfile(Flac/Opus, 免子进程) → ffmpeg 兜底。"""
     direct = _direct_wav_samples(src)
     if direct is not None:
         rate, samples = direct
     else:
-        wav = _to_wav16k(src)
-        try:
-            rate, samples = _read_samples(wav)
-        finally:
+        samples, rate = _sf_read_16k(src)
+        if samples is None:
+            wav = _to_wav16k(src)
             try:
-                os.remove(wav)
-            except OSError:
-                pass
+                rate, samples = _read_wav_file(wav)
+            finally:
+                try:
+                    os.remove(wav)
+                except OSError:
+                    pass
     if samples.size == 0:
-        return ""
+        return "", rate, samples
 
     started = time.monotonic()
     if ASR_TYPE == "zipformer":
@@ -299,16 +425,58 @@ def _transcribe_sync(src: str) -> str:
         # v2.0.1 会丢弃标签 token，events 通常为空；保留此判断以兼容未来版本
         if events and not all(e == "Speech" for e in events):
             logger.info("丢弃非语音事件: %s", events)
-            return ""
+            return "", rate, samples
         if _is_filler(text):
             logger.info("丢弃语气词/单字结果: %r", text)
-            return ""
+            return "", rate, samples
 
-    return text
+    return text, rate, samples
 
 
-@app.post("/v1/audio/transcriptions")
-@app.post("/audio/transcriptions")
+@app.post("/v1/speaker/enroll", dependencies=[Depends(_check_auth)])
+@app.post("/speaker/enroll", dependencies=[Depends(_check_auth)])
+async def speaker_enroll(file: UploadFile = File(...), name: str = Form(...)):
+    """注册声纹：同一姓名可多次注册，样本越多越准。"""
+    name = name.strip()[:64]
+    if not name or name == "__skip__":
+        raise HTTPException(status_code=400, detail="invalid name")
+    samples = await _read_samples(file)
+    if samples.size < 16000 * 2:
+        raise HTTPException(status_code=400, detail="audio too short (min 2s)")
+    emb = await asyncio.get_running_loop().run_in_executor(_pool, _embedding, samples)
+    with _speaker_lock:
+        db = _load_db()
+        db.setdefault(name, [])
+        if len(db[name]) < 20:  # 每人最多 20 段，防止无限膨胀
+            db[name].append(emb)
+        else:
+            db[name][-1] = emb
+        _save_db(db)
+        avg = [sum(col) / len(db[name]) for col in zip(*db[name])]
+    score = _cos(emb, avg)
+    logger.info("声纹注册: %s（%d 段，自相似度 %.3f）", name, len(db[name]), score)
+    return {"ok": True, "name": name, "score": round(score, 3)}
+
+
+@app.get("/v1/speaker/list", dependencies=[Depends(_check_auth)])
+@app.get("/speaker/list", dependencies=[Depends(_check_auth)])
+def speaker_list():
+    return {"names": list(_load_db().keys())}
+
+
+@app.post("/v1/speaker/identify", dependencies=[Depends(_check_auth)])
+@app.post("/speaker/identify", dependencies=[Depends(_check_auth)])
+async def speaker_identify(file: UploadFile = File(...)):
+    samples = await _read_samples(file)
+    if samples.size < 16000 * 2:
+        return {"speaker": None, "score": 0.0}
+    emb = await asyncio.get_running_loop().run_in_executor(_pool, _embedding, samples)
+    name, score = await asyncio.get_running_loop().run_in_executor(_pool, _identify, emb)
+    return {"speaker": name, "score": round(score, 3)}
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(_check_auth)])
+@app.post("/audio/transcriptions", dependencies=[Depends(_check_auth)])
 async def transcriptions(
     file: UploadFile = File(...),
     model: str = Form("sensevoice-small"),
@@ -327,12 +495,28 @@ async def transcriptions(
         src = tmp.name
     try:
         try:
-            text = await asyncio.get_running_loop().run_in_executor(
+            text, rate, samples = await asyncio.get_running_loop().run_in_executor(
                 _pool, _transcribe_sync, src
             )
         except subprocess.CalledProcessError:
             return {"text": "", "error": "invalid audio data"}
-        return {"text": text}
+        result = {"text": text}
+        # 声纹顺带比对：仅在启用且库非空时；失败不影响转写结果。
+        # samples 由 _transcribe_sync 原样带回（wav/flac/opus 统一 16k float32），不再二次读文件。
+        if SV_SPEAKER_MODEL and text and _load_db():
+            try:
+                if samples is not None and samples.size >= 16000 * 2:
+                    emb = await asyncio.get_running_loop().run_in_executor(
+                        _pool, _embedding, samples
+                    )
+                    name, score = await asyncio.get_running_loop().run_in_executor(
+                        _pool, _identify, emb
+                    )
+                    result["speaker"] = name or "unknown"
+                    result["speaker_score"] = round(score, 3)
+            except Exception as e:
+                logger.warning("顺带声纹比对失败（不影响转写）: %s", e)
+        return result
     finally:
         with _pending_lock:
             _pending -= 1

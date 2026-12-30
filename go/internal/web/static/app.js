@@ -134,7 +134,15 @@ function connectWS() {
   const token = new URLSearchParams(location.search).get('token') || '';
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws${token ? '?token='+encodeURIComponent(token) : ''}`);
-  ws.onopen = () => { setStatus('已连接', 'ok'); fetchHealth(); };
+  ws.onopen = () => {
+    setStatus('已连接', 'ok'); fetchHealth();
+    // 断线重连后服务端 WSClient 的 listening 状态是全新的（false）：按钮还亮着
+    // 就必须重新订阅音频，否则页面显示在播放但没有声音。
+    if (listening && audioCtx) {
+      audioBuf = []; audioStarted = false; nextPlayTime = 0;
+      try { ws.send(JSON.stringify({type:'listen', on:true})); } catch (e) {}
+    }
+  };
   ws.onclose = () => { setStatus('重连中…', 'warn'); setTimeout(connectWS, 2000); };
   ws.onerror = () => setStatus('连接异常', 'err');
   ws.onmessage = ev => {
@@ -454,10 +462,10 @@ const FIELDS = [
     ['segment_audio_max','段音频保留上限（条）','number','1-2000，按数量滚动清理'],
   ]],
   ['转发到聊天室', [
-    ['push_chat_enabled','启用转发推送','bool','识别通过的每句文字实时推送到导航站聊天室（仅在线可见，不存历史）'],
-    ['push_chat_room','聊天室名称','text','与导航站聊天室输入的房间名一致（默认：悠悠的聊天室）'],
+    ['push_chat_enabled','启用转发推送','bool','识别通过的每句文字实时推送到导航站聊天室（仅在线可见，不存历史）。⚠ 公共 MQTT 上任何知道房间名的人都能看到，勿转发家庭隐私对话'],
+    ['push_chat_room','聊天室名称','text','与导航站聊天室输入的房间名一致（默认：悠悠的聊天室）；中文会逐字替换为 -，房间名越通用越容易被别人撞上'],
     ['push_chat_nick','推送昵称','text','聊天室里显示的发件人名称'],
-    ['push_chat_broker','MQTT 服务地址','text','与聊天室页面一致，一般不用改'],
+    ['push_chat_broker','MQTT 服务地址','text','与聊天室页面一致，一般不用改；长期使用建议自建带认证的 broker'],
   ]],
   ['过滤与时段', [
     ['filter_noise_text','过滤语气词/幻觉短词','bool',null],

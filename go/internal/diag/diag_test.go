@@ -28,6 +28,36 @@ func TestLogBufferSincePaging(t *testing.T) {
 	}
 }
 
+// 各引擎错误串自带 http_<状态码>，调用方传 statusCode=0 时应能解析出来，
+// 否则 401/5xx 全落进 unknown 分支。
+func TestDescribeExceptionParsesHTTPStatus(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want string
+	}{
+		{"http_401: invalid api key", "http_401"},
+		{"openai http_403: forbidden", "http_403"},
+		{"HTTP_502: bad gateway", "http_502"},
+		{"http_404: not found", "http_404"},
+		{"dial tcp 1.2.3.4:443: connect: connection refused", "unknown"},
+	}
+	for _, c := range cases {
+		code, _, _ := DescribeException(errString(c.msg), 0)
+		if code != c.want {
+			t.Errorf("DescribeException(%q) code=%q, want %q", c.msg, code, c.want)
+		}
+	}
+	// 调用方已给出状态码时以参数为准
+	code, _, _ := DescribeException(errString("http_500: oops"), 401)
+	if code != "http_401" {
+		t.Errorf("显式状态码应优先, got %q", code)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
 // 环形缓冲溢出后保留最新的 capacity 条，顺序不变。
 func TestLogBufferRingOrder(t *testing.T) {
 	b := NewLogBuffer(5, "", 0, 0)

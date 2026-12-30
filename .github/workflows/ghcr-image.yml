@@ -4,10 +4,11 @@ name: build-ghcr-image
 
 on:
   push:
-    branches: [main, go-rewrite]
+    branches: [main]
     tags: ["v*"]
     paths:
       - "go/**"
+      - "Dockerfile"
       - ".github/workflows/ghcr-image.yml"
   workflow_dispatch:
 
@@ -25,6 +26,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: go/go.sum
+
+      - name: Run tests
+        run: go test ./...
+        working-directory: go
 
       - name: Lowercase image name
         id: img

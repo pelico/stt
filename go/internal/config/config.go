@@ -294,6 +294,9 @@ func validate(key string, raw any) (any, error) {
 		if key == "push_chat_room" && sv == "" {
 			return nil, fmt.Errorf("聊天室名称不能为空")
 		}
+		if key == "queue_mode" && sv != "durable" && sv != "realtime" {
+			return nil, fmt.Errorf("queue_mode 只能是 durable 或 realtime")
+		}
 		if key == "push_chat_nick" && sv == "" {
 			return nil, fmt.Errorf("推送昵称不能为空")
 		}
@@ -332,10 +335,6 @@ func validate(key string, raw any) (any, error) {
 		case "vad_min_speech_frames":
 			if v < 1 || v > 100 {
 				return nil, fmt.Errorf("vad_min_speech_frames 必须在 1-100")
-			}
-		case "vad_rms_dbfs":
-			if v < -80 || v > -10 {
-				return nil, fmt.Errorf("vad_rms_dbfs 必须在 -80 ~ -10")
 			}
 		case "vad_preroll_ms":
 			if v < 0 || v > 1000 {
@@ -389,6 +388,10 @@ func validate(key string, raw any) (any, error) {
 			return nil, fmt.Errorf("%s 必须是数字", key)
 		}
 		switch key {
+		case "vad_rms_dbfs":
+			if v < -80 || v > -10 {
+				return nil, fmt.Errorf("vad_rms_dbfs 必须在 -80 ~ -10")
+			}
 		case "vad_min_speech_ratio":
 			if v < 0 || v > 1 {
 				return nil, fmt.Errorf("vad_min_speech_ratio 必须在 0 ~ 1")
@@ -584,6 +587,13 @@ func (c *RuntimeConfig) Update(patch map[string]any) ([]string, error) {
 				// 允许显式清空（clear_access_password=true）以关闭口令。
 				if key != "access_password" || patch["clear_access_password"] != true {
 					continue
+				}
+			}
+			// ffmpeg_path 指向可执行文件，允许运行时修改等于任意程序执行入口，只认环境变量。
+			if key == "ffmpeg_path" {
+				if cur, _ := c.values[key].(string); s != cur {
+					c.mu.Unlock()
+					return nil, fmt.Errorf("ffmpeg_path 只能通过环境变量设置，不支持运行时修改")
 				}
 			}
 		}

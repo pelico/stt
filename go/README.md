@@ -52,7 +52,7 @@ HTTP_PORT=8000 DB_PATH=./data/asr.db SETTINGS_PATH=./data/settings.json ./stt
 ## 环境变量
 
 与 Python 版完全相同（见上一级目录的 README.md）。Go 版额外支持：
-- `FFMPEG_PATH`（默认 `ffmpeg`）
+- `FFMPEG_PATH`（默认 `ffmpeg`，只能通过环境变量设置，运行时不支持页面/接口修改）
 - `AUDIO_DIR`（默认 `/data/audio`）
 - `ACCESS_PASSWORD`（页面访问口令，与 `ACCESS_TOKEN` 等效，也可运行时在设置里修改）
 - `PUSH_CHAT_ENABLED` / `PUSH_CHAT_ROOM` / `PUSH_CHAT_NICK` / `PUSH_CHAT_BROKER`（转发到 111daohang 聊天室，默认关闭；也可在网页设置里改）
@@ -70,6 +70,12 @@ HTTP_PORT=8000 DB_PATH=./data/asr.db SETTINGS_PATH=./data/settings.json ./stt
   `push_chat_enabled` / `push_chat_connected` / `push_chat_room` / `push_chat_last_error`；
 - 聊天室基于公共 MQTT（QoS 0、无 retained、无历史库）：**只有当前在房间里的人能看到推送**，
   不在房间时推送的消息之后进入不会补发。
+
+> ⚠️ **隐私警告**：默认 broker 是公共的 `broker.emqx.io`，没有认证，**任何知道房间名的人（甚至用
+> 通配符订阅 `trae-chat-v1/#` 的人）都能收到识别内容**。房间名里的中文会被逐字替换成 `-`，
+> 通用房间名（如默认「悠悠的聊天室」→ `trae-chat-v1/------`）很容易和别人撞主题。
+> - 不要把家里的对话转发到公共聊天室；如曾开启，建议先在设置里关闭；
+> - 长期使用请换成**自建、带认证的 MQTT broker**（填入 `PUSH_CHAT_BROKER`），仅改房间名不够安全。
 
 ## 前端快捷入口
 

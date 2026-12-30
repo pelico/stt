@@ -113,18 +113,43 @@ func (a *AuthGuard) setSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// CheckToken 校验请求头/查询参数里的明文口令（?token= / X-Access-Token），
+// 失败次数与登录共用同一套锁定计数，避免这两个入口绕过登录页的次数限制。
+func (a *AuthGuard) CheckToken(supplied string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.password == "" {
+		return true
+	}
+	if time.Now().Before(a.lockedUntil) {
+		return false
+	}
+	if passwordMatches(supplied, a.password) {
+		a.fails = 0
+		return true
+	}
+	if supplied != "" {
+		a.fails++
+		if a.fails >= 8 {
+			a.lockedUntil = time.Now().Add(5 * time.Minute)
+			a.fails = 0
+		}
+	}
+	return false
+}
+
 func (a *AuthGuard) authorized(r *http.Request) bool {
-	password := a.Password()
-	if password == "" {
+	if !a.Enabled() {
 		return true
 	}
 	supplied := r.Header.Get("X-Access-Token")
 	if supplied == "" {
 		supplied = r.URL.Query().Get("token")
 	}
-	if passwordMatches(supplied, password) {
-		return true
+	if supplied != "" {
+		return a.CheckToken(supplied)
 	}
+	password := a.Password()
 	cookie, err := r.Cookie(cookieName)
 	if err != nil {
 		return false

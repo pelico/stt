@@ -6,11 +6,16 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// httpStatusRE 从引擎错误字符串（如 "http_401: ..."）里补回 HTTP 状态码。
+var httpStatusRE = regexp.MustCompile(`http_(\d{3})`)
 
 // LogEntry is one log line shown in the web log viewer.
 type LogEntry struct {
@@ -80,7 +85,18 @@ func (b *LogBuffer) Add(level, format string, args ...any) {
 		}
 	}
 	b.mu.Unlock()
-	slog.Debug(msg)
+	// 按业务级别输出到 stdout：docker logs 默认 INFO 级别下也能看到业务日志
+	// （以前所有日志都按 Debug 打，默认级别下 docker logs 是空的）。
+	switch strings.ToUpper(level) {
+	case "ERROR":
+		slog.Error(msg)
+	case "WARN", "WARNING":
+		slog.Warn(msg)
+	case "DEBUG":
+		slog.Debug(msg)
+	default:
+		slog.Info(msg)
+	}
 }
 
 func (b *LogBuffer) rotate() {
@@ -207,6 +223,13 @@ func (m *ASRMetrics) Snapshot() map[string]any {
 func DescribeException(err error, statusCode int) (code, detail, hint string) {
 	msg := err.Error()
 	lower := strings.ToLower(msg)
+	// 各引擎把状态码拼在错误串里（http_401: ...），调用方只传 0，这里补回状态码，
+	// 否则 401/5xx 等统一落进 unknown 分支，日志看不出原因。
+	if statusCode == 0 {
+		if m := httpStatusRE.FindStringSubmatch(lower); len(m) == 2 {
+			statusCode, _ = strconv.Atoi(m[1])
+		}
+	}
 	switch {
 	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
 		if strings.Contains(lower, "connect") || strings.Contains(lower, "dial") {

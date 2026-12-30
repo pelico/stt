@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -110,6 +111,9 @@ func (s *Server) log(level, format string, args ...any) {
 }
 
 func (s *Server) Start() {
+	if s.cfg.Str("access_password") == "" {
+		s.log("WARN", "未设置访问口令：能访问本服务的人都可以听实时音频、改设置；建议在设置里设置访问口令")
+	}
 	s.chatPush.Start()
 	s.rtspHist.Add(s.cfg.Str("rtsp_url"))
 	s.cfg.Subscribe(func(changed []string) {
@@ -121,7 +125,7 @@ func (s *Server) Start() {
 				}
 			}
 			if k == "queue_mode" {
-				s.log("WARN", "识别队列模式已变更，需重启容器后生效")
+				s.log("INFO", "识别队列模式已变更，消费循环将自动切换")
 			}
 			switch k {
 			case "push_chat_enabled":
@@ -233,7 +237,7 @@ func (s *Server) getEngine() asr.Engine {
 	return e
 }
 
-func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
+func (s *Server) onSpeechSegment(pcm []byte, wallISO string) stream.SegmentOutcome {
 	started := time.Now()
 	cfg := s.cfg
 	durationSec := len(pcm) / 32000
@@ -242,19 +246,20 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 		backlog = s.streamer.Backlog()
 	}
 	if !cfg.Bool("asr_enabled") {
-		return true
+		return stream.SegmentDone
 	}
 	s.mu.RLock()
 	blocked := time.Now().Before(s.asrBlockedUntil)
 	s.mu.RUnlock()
 	if blocked {
-		s.log("DEBUG", "识别服务熔断中，跳过本段")
-		return false
+		// 熔断期间并没有真正请求识别，返回 Defer 让队列保持这段音频且不计失败次数
+		s.log("DEBUG", "识别服务熔断中，本段暂缓识别")
+		return stream.SegmentDefer
 	}
 
 	engine := s.getEngine()
 	if engine == nil {
-		return false
+		return stream.SegmentDefer
 	}
 	pred, _ := engine.(asr.SlowPredictor)
 	reqID := s.metrics.NextID()
@@ -289,7 +294,7 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 			s.log("WARN", "识别服务连续失败，熔断 %d 秒后探活", backoffSec)
 			s.broadcast(map[string]any{"type": "asr_state", "blocked": true, "retry_in": backoffSec})
 		}
-		return false
+		return stream.SegmentRetry
 	}
 
 	s.mu.Lock()
@@ -328,13 +333,13 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 		reqID, slowMark, latency, predicted, spkLabel, len([]rune(text)), truncate(text, 80))
 
 	if text == "" {
-		return true
+		return stream.SegmentDone
 	}
 	if cfg.Bool("filter_noise_text") {
 		if reason := filter.NoiseReason(text, cfg.Str("filter_ignore_words")); reason != "" {
 			s.log("INFO", "丢弃噪音识别结果 (%s): %s", reason, text)
 			s.dumpRejected(pcm, "text-"+reason)
-			return true
+			return stream.SegmentDone
 		}
 	}
 
@@ -350,14 +355,12 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 		audioPath = s.segments.Save(pcm)
 	}
 	rec, err := s.history.Save(text, durationSec, cfg.Str("asr_engine"), capturedAt, speaker, speakerScore, audioPath)
-	var timestamp string
-	var id any
 	if err != nil {
-		s.log("ERROR", "保存数据库失败: %v", err)
-		timestamp = capturedAt.Format("2006-01-02T15:04:05")
-	} else {
-		timestamp, id = rec.Timestamp, rec.ID
+		// 入库失败不能算处理成功，否则队列会把这段音频删掉（与「完整优先」不符）
+		s.log("ERROR", "保存数据库失败，本段稍后重试: %v", err)
+		return stream.SegmentRetry
 	}
+	timestamp, id := rec.Timestamp, rec.ID
 	_ = backlog
 	s.broadcast(map[string]any{
 		"type": "transcript", "text": text, "timestamp": timestamp,
@@ -368,7 +371,7 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) bool {
 	if s.chatPush != nil {
 		s.chatPush.Push(text)
 	}
-	return true
+	return stream.SegmentDone
 }
 
 func (s *Server) isSlow(latency, audioSec float64) bool {
@@ -428,6 +431,11 @@ func (s *Server) Routes() http.Handler {
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		// 跨站请求防护：浏览器发起的写操作必须同源（Origin 为空表示非浏览器客户端，如 curl）
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !originAllowed(r) {
+			writeJSON(w, 403, map[string]any{"detail": "cross-origin request blocked"})
+			return
+		}
 		if !s.auth.Enabled() || path == "/login" || path == "/api/login" || path == "/api/logout" || path == "/api/health" || path == "/favicon.ico" {
 			next.ServeHTTP(w, r)
 			return
@@ -444,9 +452,23 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// originAllowed 校验浏览器发起的跨站请求：Origin 为空（非浏览器客户端）放行，
+// 否则要求 Origin 的 host 与请求 Host 一致。防恶意网页借用户浏览器连 WS / 调写接口。
+func originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
 var upgrader = websocket.Upgrader{
 	ReadBufferSize: 4096, WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool { return originAllowed(r) },
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -696,13 +718,16 @@ func (s *Server) enrollSpeaker(name, path string) (string, error) {
 			req.Header.Set("Content-Type", mp.FormDataContentType())
 			ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
 			resp, err := sharedHTTP.Do(req.WithContext(ctx))
-			cancel()
 			if err != nil {
+				cancel()
 				lastErr = fmt.Errorf("请求失败(第%d次): %w", attempt+1, err)
 				continue
 			}
+			// cancel 必须等响应体读完再调用：Do() 返回时 body 还在传输，
+			// 提前取消会让读取报 context canceled，表现为响应被截断（bad_response）。
 			data, rerr := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			cancel()
 			if rerr != nil {
 				lastErr = fmt.Errorf("响应传输中断(第%d次,已读%d字节): %w", attempt+1, len(data), rerr)
 				continue
@@ -765,8 +790,8 @@ func (s *Server) handleSpeakers(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.Str("openai_api_key"))
 		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 		resp, err := sharedHTTP.Do(req.WithContext(ctx))
-		cancel()
 		if err != nil {
+			cancel()
 			s.log("WARN", "读取声纹名单失败: %v", err)
 			continue
 		}
@@ -775,6 +800,7 @@ func (s *Server) handleSpeakers(w http.ResponseWriter, r *http.Request) {
 		}
 		err = json.NewDecoder(resp.Body).Decode(&parsed)
 		resp.Body.Close()
+		cancel() // 读完响应体再取消，避免 body 被 context canceled 截断
 		if resp.StatusCode == 404 {
 			continue // 换下一个前缀候选
 		}
@@ -810,6 +836,21 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := dec.Decode(&patch); err != nil {
 			writeJSON(w, 400, map[string]any{"detail": "invalid JSON"})
 			return
+		}
+		// 防密钥外泄：改 openai_base_url 时必须同时重新填写 API Key，
+		// 否则已保存的 Key 会在下一次转写请求里被发到新地址。
+		if rawBase, ok := patch["openai_base_url"]; ok {
+			newBase := strings.TrimSpace(fmt.Sprint(rawBase))
+			if newBase != s.cfg.Str("openai_base_url") {
+				newKey := ""
+				if rawKey, has := patch["openai_api_key"]; has {
+					newKey = strings.TrimSpace(fmt.Sprint(rawKey))
+				}
+				if newKey == "" || strings.Contains(newKey, "****") {
+					writeJSON(w, 400, map[string]any{"detail": "修改接口地址需同时重新填写 API Key（防止已保存的 Key 被转发到新地址）"})
+					return
+				}
+			}
 		}
 		changed, err := s.cfg.Update(patch)
 		if err != nil {
@@ -887,7 +928,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	s.engineMu.Unlock()
 	writeJSON(w, 200, map[string]any{
-		"status": "ok", "rtsp_url": s.cfg.Str("rtsp_url"), "asr_engine": s.cfg.Str("asr_engine"),
+		"status": "ok", "rtsp_url": maskURLCredentials(s.cfg.Str("rtsp_url")), "asr_engine": s.cfg.Str("asr_engine"),
 		"engine_ready": s.cfg.EngineReady(), "asr_enabled": s.cfg.Bool("asr_enabled"),
 		"stream_enabled":       s.cfg.Bool("stream_enabled"),
 		"asr_schedule_enabled": s.cfg.Bool("asr_schedule_enabled"),
@@ -906,6 +947,33 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"push_chat_room":       s.cfg.Str("push_chat_room"),
 		"push_chat_last_error": pushLastError,
 	})
+}
+
+// maskURLCredentials 隐藏 URL 里的账号密码：/api/health 无需登录即可访问，
+// rtsp_url 若带 user:pass@ 会直接泄露摄像头凭据。
+func maskURLCredentials(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	// 不能用 u.String()：它会把 *** 转义成 %2A%2A%2A，直接替换原始串里的 userinfo 段
+	i := strings.Index(raw, "//")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+2:]
+	authority := rest
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		authority = rest[:j]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return raw
+	}
+	return raw[:i+2] + "***@" + rest[at+1:]
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
