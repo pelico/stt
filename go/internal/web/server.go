@@ -376,7 +376,7 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) stream.SegmentOutco
 	return stream.SegmentDone
 }
 
-// chatLine 把说话人标签并入聊天室正文，格式如【月月 66%：今天转过去的，你可以把。】。
+// chatLine 把说话人标签并入聊天室正文，格式如「月月 66%：今天转过去的，你可以把。」。
 // 未识别出说话人时原样返回文本。
 func chatLine(speaker, score, text string) string {
 	name := strings.TrimSpace(speaker)
@@ -387,9 +387,9 @@ func chatLine(speaker, score, text string) string {
 		name = "混说"
 	}
 	if v, err := strconv.ParseFloat(strings.TrimSpace(score), 64); err == nil && v > 0 {
-		return fmt.Sprintf("【%s %d%%：%s】", name, int(math.Round(v*100)), text)
+		return fmt.Sprintf("%s %d%%：%s", name, int(math.Round(v*100)), text)
 	}
-	return fmt.Sprintf("【%s：%s】", name, text)
+	return fmt.Sprintf("%s：%s", name, text)
 }
 
 func (s *Server) isSlow(latency, audioSec float64) bool {
