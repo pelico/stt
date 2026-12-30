@@ -72,6 +72,23 @@ func TestCheckTokenSharesLockout(t *testing.T) {
 	}
 }
 
+func TestChatLine(t *testing.T) {
+	cases := []struct {
+		speaker, score, text, want string
+	}{
+		{"月月", "0.66", "今天转过去的，你可以把。", "【月月 66%：今天转过去的，你可以把。】"},
+		{"悠悠", "0.763", "你好", "【悠悠 76%：你好】"},
+		{"月月", "", "你好", "【月月：你好】"},
+		{"__skip__", "0.9", "多人说话", "【混说 90%：多人说话】"},
+		{"", "0.5", "你好", "你好"},
+	}
+	for _, c := range cases {
+		if got := chatLine(c.speaker, c.score, c.text); got != c.want {
+			t.Errorf("chatLine(%q,%q,%q)=%q, want %q", c.speaker, c.score, c.text, got, c.want)
+		}
+	}
+}
+
 // 跨站写请求在鉴权之前就被拒绝；GET 与同源写请求正常放行。
 func TestAuthMiddlewareBlocksCrossOriginWrites(t *testing.T) {
 	s := &Server{auth: NewAuthGuard("")}

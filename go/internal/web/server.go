@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -368,10 +369,27 @@ func (s *Server) onSpeechSegment(pcm []byte, wallISO string) stream.SegmentOutco
 		"speaker": speaker, "speaker_score": speakerScore,
 	})
 	// 转发到 MQTT 聊天室（异步队列，不影响识别主链路；未开启时为空操作）。
+	// 聊天室页面只渲染纯文本气泡，不支持结构化声纹字段，所以把说话人并入正文。
 	if s.chatPush != nil {
-		s.chatPush.Push(text)
+		s.chatPush.Push(chatLine(speaker, speakerScore, text))
 	}
 	return stream.SegmentDone
+}
+
+// chatLine 把说话人标签并入聊天室正文，格式如【月月 66%：今天转过去的，你可以把。】。
+// 未识别出说话人时原样返回文本。
+func chatLine(speaker, score, text string) string {
+	name := strings.TrimSpace(speaker)
+	if name == "" {
+		return text
+	}
+	if name == "__skip__" {
+		name = "混说"
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(score), 64); err == nil && v > 0 {
+		return fmt.Sprintf("【%s %d%%：%s】", name, int(math.Round(v*100)), text)
+	}
+	return fmt.Sprintf("【%s：%s】", name, text)
 }
 
 func (s *Server) isSlow(latency, audioSec float64) bool {
