@@ -459,8 +459,12 @@ func (s *Streamer) runOnce(ctx context.Context) bool {
 	timeoutSec := max(5, cfg.Int("ffmpeg_timeout"))
 
 	reader := bufio.NewReaderSize(stdout, 64*1024)
+	chunks, readErrCh, stopReader := startChunkReader(reader)
+	defer stopReader()
+	readTimeout := time.Duration(timeoutSec) * time.Second
+	readTimer := time.NewTimer(readTimeout)
+	defer readTimer.Stop()
 	buffer := []byte{}
-	frameBuf := []byte{}
 	speechBuffer := []byte{}
 	silenceCount := 0
 	speechFrames := 0
@@ -490,24 +494,49 @@ func (s *Streamer) runOnce(ctx context.Context) bool {
 			maxSegmentSec = defaultMaxSegmentSec
 		}
 		energyOnly := cfg.Str("vad_engine") == "energy"
-		if len(frameBuf) != frameBytes {
-			frameBuf = make([]byte, frameBytes)
-		}
 
-		readCtx, cancelRead := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-		n, err := readFull(readCtx, reader, frameBuf)
-		cancelRead()
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				s.cb.Log("WARN", "ffmpeg %d 秒无音频数据，判定拉流卡死，准备重连", timeoutSec)
-			} else if err != io.EOF {
-				s.cb.Log("WARN", "读取 ffmpeg 音频失败: %v", err)
+		// 等够一帧音频；超时或读端结束则断开重连。
+		streamDone := false
+		for len(buffer) < frameBytes {
+			if ctx.Err() != nil {
+				streamDone = true
+				break
 			}
+			if !readTimer.Stop() {
+				select {
+				case <-readTimer.C:
+				default:
+				}
+			}
+			readTimer.Reset(readTimeout)
+			select {
+			case <-ctx.Done():
+				streamDone = true
+			case chunk, ok := <-chunks:
+				if !ok {
+					select {
+					case rerr := <-readErrCh:
+						if rerr != nil && !errors.Is(rerr, io.EOF) {
+							s.cb.Log("WARN", "读取 ffmpeg 音频失败: %v", rerr)
+						}
+					default:
+					}
+					streamDone = true
+				} else {
+					gotData = true
+					buffer = append(buffer, chunk...)
+				}
+			case <-readTimer.C:
+				s.cb.Log("WARN", "ffmpeg %d 秒无音频数据，判定拉流卡死，准备重连", timeoutSec)
+				streamDone = true
+			}
+			if streamDone {
+				break
+			}
+		}
+		if streamDone {
 			break
 		}
-		gotData = true
-		data := frameBuf[:n]
-		buffer = append(buffer, data...)
 		for len(buffer) >= frameBytes {
 			f := buffer[:frameBytes]
 			buffer = buffer[frameBytes:]
@@ -633,40 +662,41 @@ func (s *Streamer) runOnce(ctx context.Context) bool {
 	return gotData
 }
 
-type readResult struct {
-	n   int
-	err error
-}
-
-// readFull 必须能被 context 打断：Windows 上匿名管道不支持 SetReadDeadline，
-// 而 bufio.Reader.Read 会一直阻塞，循环开头检查 ctx.Err() 救不了无数据卡死。
-func readFull(ctx context.Context, r *bufio.Reader, buf []byte) (int, error) {
-	ch := make(chan readResult, 1)
+// startChunkReader 启动常驻读取协程，把 ffmpeg stdout 当前可用的数据块送入 chunks，
+// 整个拉流会话只用一个 goroutine（此前每读一帧就新建 goroutine + channel + select，
+// 20ms 一帧即每秒 50 次，在低配 ARM 上纯属调度与分配开销）。
+// 仍不能依赖带 deadline 的阻塞读：Windows 上匿名管道不支持 SetReadDeadline。
+func startChunkReader(r *bufio.Reader) (chunks <-chan []byte, errCh <-chan error, stop func()) {
+	ch := make(chan []byte, 8)
+	ech := make(chan error, 1)
+	quit := make(chan struct{})
 	go func() {
-		n, err := readFullBlocking(r, buf)
-		ch <- readResult{n: n, err: err}
+		defer close(ch)
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case ch <- chunk:
+				case <-quit:
+					return
+				}
+			}
+			if err != nil {
+				ech <- err
+				return
+			}
+		}
 	}()
-	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case res := <-ch:
-		return res.n, res.err
-	}
-}
-
-func readFullBlocking(r *bufio.Reader, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := r.Read(buf[total:])
-		total += n
-		if err != nil {
-			return total, err
-		}
-		if total >= len(buf) {
-			break
+	return ch, ech, func() {
+		select {
+		case <-quit:
+		default:
+			close(quit)
 		}
 	}
-	return total, nil
 }
 
 func tailSlice(b []byte, limit int) []byte {
